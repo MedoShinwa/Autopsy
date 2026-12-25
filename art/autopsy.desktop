@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Autopsy
+GenericName=Search engine
+Comment=Your own metasearch engine for people and AI programs
+Exec=autopsy
+Icon=autopsy
+Terminal=false
+Categories=Network;
+Keywords=search;web;mcp;

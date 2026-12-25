@@ -1,0 +1,41 @@
+namespace autopsy.dom
+
+test "finds tags, classes, attributes and text" {
+    let d = parse(b"<html><body><ol id=\"r\"><li class='x algo'><h2><a href=\"/a?b=1&amp;c=2\">One <b>two</b></a></h2><p>Body&nbsp;text &#x27;q&#39;</li><li class=ad>no</li></ol>")
+    let hits = d.all(0, "li", "algo")
+    assert hits.len() == 1
+    let a = d.first(hits[0], "a", "") ?? 0
+    assert d.attr(a, "href") == .Some("/a?b=1&c=2")
+    assert d.text(a) == "One two"
+    let p = d.first(hits[0], "p", "") ?? 0
+    assert d.text(p) == "Body text 'q'"
+}
+
+test "scripts, comments and void tags do not confuse the tree" {
+    let d = parse(b"<div><script>if (a<b) { '</div>' }</script><!-- <p>no</p> --><br><img src=x>seen<style>p{}</style></div><p>after")
+    let div = d.first(0, "div", "") ?? 0
+    assert d.text(div) == "seen"
+    assert d.text(0) == "seen after"
+}
+
+test "strip turns snippets into plain text" {
+    assert strip("a <em>b</em>&hellip; 1 &lt; 2 &bogus; &amp") == "a b\u{2026} 1 < 2 &bogus; &amp"
+}
+
+test "garbage never traps" (seed: u64, mut random: std.Tape) {
+    let parts: [str; 22] = ["<", ">", "</", "<a ", "href=", "\"", "'", "class", "=", "<li>", "</li>", "<script>", "</script", "<!--", "-->", "&#", "&#x", ";", "&amp;", "/", " ", "\u{e9}"]
+    let page = std.bytes.Bytes.new()
+    for _ in 0..random.pick(60) {
+        if random.pick(5) == 0 { page.push_byte(random.pick(256).to_u8()) } else { page.push_str(parts[random.pick(parts.len())]) }
+    }
+    let d = parse(page.into_vec())
+    let total: u64 = 0
+    for i in 0..d.len() + 2 {
+        total += d.text(i).len()
+        let _ = d.attr(i, "href")
+        let _ = d.has_class(i, "a")
+        assert d.end(i) <= d.len()
+    }
+    let _ = strip(d.text(0))
+    assert total < 1_000_000
+}

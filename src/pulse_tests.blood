@@ -1,0 +1,109 @@
+namespace autopsy
+
+priv fn web(q: str) -> Ask { Ask { q: q.clone() } }
+priv fn chase(ask: Ask, tried: Vec<Pick>) -> Hunt { Hunt { ask: ask.clone(), routes: ["direct"], tried: tried.clone() } }
+priv const S: u64 = 1_000_000_000
+
+test "a limited engine is replaced and stays away as long as it asked" {
+    let b = Body {}
+    let g = donor_at("google") ?? 0
+    let first = b.pick(1000 * S, chase(web("x"), []))
+    assert first is .Some(_)
+    b.report(1000 * S, g, "direct", .Clotted(.Limited(7200)))
+    let t: u64 = 1001 * S
+    let seen: Vec<Pick> = []
+    while b.pick(t, chase(web("x"), seen)) is .Some(p) { seen.push(p) }
+    assert !seen.any({ p => p.row == g })
+    assert seen.len() >= 8
+    assert b.pulses[b.find("google|direct") ?? 0].rest_until == 1000 * S + 7200 * S
+    // Google Images is the same company, so it rests too.
+    let pics = Ask { q: "x", category: .Images }
+    let p2 = b.pick(1100 * S, chase(pics, []))
+    assert p2 is .Some(p) && DONORS[p.row].group != "google"
+}
+
+test "another route takes over for the same engine" {
+    let b = Body {}
+    let g = donor_at("google") ?? 0
+    b.report(1000 * S, g, "direct", .Clotted(.Limited(0)))
+    let h = Hunt { ask: Ask { q: "x", only: ["google"] }, routes: ["direct", "socks5 127.0.0.1:9050"] }
+    let p = b.pick(1001 * S, h)
+    assert p is .Some(x) && x.row == g && x.route == 1
+}
+
+test "a broken proxy is set aside without blaming the engines" {
+    let b = Body {}
+    let g = donor_at("google") ?? 0
+    b.report(1000 * S, g, "p", .Clotted(.Route))
+    let h = Hunt { ask: web("x"), routes: ["direct", "p"] }
+    let seen: Vec<Pick> = []
+    while b.pick(1001 * S, Hunt { ask: h.ask.clone(), routes: h.routes.clone(), tried: seen.clone() }) is .Some(p) { seen.push(p) }
+    assert !seen.any({ p => p.route == 1 })
+    assert seen.any({ p => p.row == g })
+}
+
+test "refusals rest an engine longer each time, up to a limit" {
+    assert rest_seconds(.Limited(0), 1) == 60
+    assert rest_seconds(.Limited(0), 3) == 240
+    assert rest_seconds(.Limited(0), 20) == 3600
+    assert rest_seconds(.Limited(600), 1) == 600
+    assert rest_seconds(.Captcha, 1) == 900
+    assert rest_seconds(.Timeout, 1) < rest_seconds(.Denied, 1)
+}
+
+test "a burst of searches is spread over many engines" {
+    let b = Body {}
+    let count: Vec<u64> = Vec.filled(DONORS.len(), 0)
+    // 40 searches in 40 seconds, three engines each.
+    for i in 0..40u64 {
+        let tried: Vec<Pick> = []
+        for _ in 0..3u64 {
+            if b.pick((5000 + i) * S, chase(web("q"), tried)) is .Some(p) {
+                tried.push(p)
+                count[p.row] += 1
+            }
+        }
+        assert tried.len() == 3
+    }
+    let used: u64 = 0
+    let most: u64 = 0
+    for n in count {
+        if n > 0 { used += 1 }
+        most = std.num.max(most, n)
+    }
+    assert used >= 8
+    assert most <= 20
+}
+
+test "keyed engines sleep until they have a key" {
+    let brave = donor_at("brave") ?? 0
+    assert !chase(web("x"), []).wants(brave)
+    assert Hunt { ask: web("x"), routes: ["direct"], keys: ["brave"] }.wants(brave)
+}
+
+test "silent refusals are noticed" {
+    let b = Body {}
+    let y = donor_at("yep") ?? 0
+    for i in 0..4u64 { b.report((10 + i) * S, y, "direct", .Flowed { hits: 0, ms: 100 }) }
+    let h = Hunt { ask: Ask { q: "x", only: ["yep"] }, routes: ["direct"] }
+    assert b.pick(20 * S, h) is .None
+    b.report(700 * S, y, "direct", .Flowed { hits: 5, ms: 100 })
+    assert b.pick(701 * S, h) is .Some(_)
+}
+
+test "when everything rests, the wait is known" {
+    let b = Body {}
+    let h = Hunt { ask: Ask { q: "x", only: ["yep"] }, routes: ["direct"] }
+    let y = donor_at("yep") ?? 0
+    b.report(100 * S, y, "direct", .Clotted(.Limited(90)))
+    assert b.pick(101 * S, h) is .None
+    assert b.soonest(110 * S, h) == 80
+    assert b.pick(101 * S, Hunt { desperate: true, ..h }) is .None
+}
+
+test "one unreadable engine does not rest its whole company" {
+    let b = Body {}
+    b.report(100 * S, donor_at("bing images") ?? 0, "direct", .Clotted(.Changed))
+    assert b.pick(101 * S, Hunt { ask: Ask { q: "x", only: ["bing"] }, routes: ["direct"] }) is .Some(_)
+    assert b.pick(101 * S, Hunt { ask: Ask { q: "x", only: ["bing images"], category: .Images }, routes: ["direct"] }) is .None
+}

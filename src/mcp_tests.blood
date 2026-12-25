@@ -1,0 +1,123 @@
+namespace autopsy
+
+priv fn tell(message: str, plan: Vec<(str, str)>) -> str needs { std.sys.Clock, std.tasks.Tasks } {
+    let seen: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    let out: str = ""
+    provide { FakeNet(plan, seen), Jar.Memory, Heart.Beating(1_000_000) } {
+        out = autopsy.mcp.handle(message, Settings {}) ?? "(silence)"
+    }
+    std.sync.Shared.release_mutex(move seen)
+    out
+}
+
+test "mcp: a client shakes hands, lists tools and searches" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let hello = std.json.Value.parse(tell(r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"llama","version":"1"}}}"#, []))?
+        assert read(hello, "result/protocolVersion") == "2025-06-18"
+        assert read(hello, "id") == "0"
+        let newer = std.json.Value.parse(tell(r#"{"jsonrpc":"2.0","id":"a","method":"initialize","params":{"protocolVersion":"2099-01-01"}}"#, []))?
+        assert read(newer, "result/protocolVersion") == "2025-11-25"
+        assert tell(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, []) == "(silence)"
+        let tools = std.json.Value.parse(tell(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#, []))?
+        assert read(tools, "result/tools/0/name") == "web_search"
+        assert read(tools, "result/tools/1/name") == "read_page"
+        assert read(tools, "result/tools/0/inputSchema/required") == "query"
+
+        let plan: Vec<(str, str)> = [("google.com", "429"), ("api.yep.com", YEP), ("puri.li", PURILI)]
+        let got = std.json.Value.parse(tell(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"web_search","arguments":{"query":"blood","count":"2"}}}"#, plan))?
+        assert read(got, "result/isError") == ""
+        let inner = std.json.Value.parse(read(got, "result/content/0/text"))?
+        assert read(inner, "query") == "blood"
+        assert dig(inner, "results") is .Some(r) && r.len() == 2
+        assert read(inner, "results/0/url").starts_with("https://")
+    }
+}
+
+test "mcp: the version without a handshake" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let meta = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}"#
+        let found = std.json.Value.parse(tell("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":{$meta}}", []))?
+        assert read(found, "result/resultType") == "complete"
+        assert read(found, "result/supportedVersions/0") == "2026-07-28"
+        let tools = std.json.Value.parse(tell("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{$meta}}", []))?
+        assert read(tools, "result/ttlMs") == "300000"
+        assert read(tools, "result/tools/0/name") == "web_search"
+        let odd = std.json.Value.parse(tell(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"1999-01-01"}}}"#, []))?
+        assert read(odd, "error/code") == "-32022"
+    }
+}
+
+test "mcp: read_page gives clean text in parts" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let page = "<html><head><title>T &amp; U</title><style>x{}</style></head><body><nav>Menu</nav><article><h1>Head</h1><p>First para with enough words to matter here, really.</p><ul><li>one<li>two</ul><script>bad()</script></article><footer>foot</footer></body></html>"
+        let plan: Vec<(str, str)> = [("page.example", page)]
+        let got = std.json.Value.parse(tell(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_page","arguments":{"url":"https://page.example/x"}}}"#, plan))?
+        let inner = std.json.Value.parse(read(got, "result/content/0/text"))?
+        assert read(inner, "title") == "T & U"
+        assert read(inner, "text") == "# Head\nFirst para with enough words to matter here, really.\n- one\n- two"
+        assert read(inner, "next_start") == ""
+        let bad = std.json.Value.parse(tell(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_page","arguments":{"url":"file:///etc/passwd"}}}"#, plan))?
+        assert dig(bad, "result/isError") is .Some(v) && v.as_bool() == .Some(true)
+    }
+}
+
+test "mcp: nonsense gets an error, never a crash" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for bad in ["", "{", "null", "3", "[]", "\"x\"", "{}", "[1,2]", "{\"id\":{}}", "{\"id\":1}", "{\"id\":1,\"method\":5}", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":[]}", "{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"web_search\",\"arguments\":7}}"] {
+            let a = tell(bad, [])
+            assert a.contains("error") || a.contains("isError") || a == "(silence)"
+            if a != "(silence)" { let _ = std.json.Value.parse(a)? }
+        }
+    }
+}
+
+test "the JSON answer keeps SearXNG's shape" {
+    let f = Found {
+        results: [Ranked { hit: Hit { url: "https://a.example/", title: "A \"quoted\"\n", text: "t\u{1}" }, engines: ["yep", "google"], positions: [1, 2], score: 1.5 }],
+        suggestions: ["more"], card: .Some(Card { title: "A", text: "x", url: "https://w.example/" }),
+        samples: [Sample { engine: "bing", label: "Bing", route: "direct", clot: .Some(.Limited(0)) }],
+    }
+    let v = std.json.Value.parse(found_json(Ask { q: "1+1" }, f))?
+    assert read(v, "results/0/engines/1") == "google"
+    assert read(v, "results/0/title") == "A \"quoted\"\n"
+    assert read(v, "unresponsive_engines/0/1") == "too many requests"
+    assert read(v, "infoboxes/0/infobox") == "A"
+    assert read(v, "answers/0/answer") == "2"
+    let _ = std.json.Value.parse(found_json(Ask { q: "" }, Found {}))?
+    assert suggest_json("a\"", ["b"]) == "[\"a\\\"\",[\"b\"]]"
+}
+
+test "sums" {
+    assert sum_text("1+1") == "2"
+    assert sum_text("(2+3)*4^2 =") == "80"
+    assert sum_text("10/4") == "2.5"
+    assert sum_text("-2^2 + 1") == "-3"
+    assert sum_text("0.1+0.2") == "0.3"
+    assert sum_text("7 % 4") == "3"
+    for no in ["blood", "555-1234", "2026-12-24", "1/0", "42", "((", "2^", "(((((1", "3.3.3+1", "2^0.5", "9^999"] { assert sum_text(no) == "" }
+    let deep: str = ""
+    for _ in 0..90u64 { deep.push("(1+") }
+    assert sum_text(deep) == ""
+}
+
+test "languages" {
+    assert clean_lang("en_gb") == "en-GB"
+    assert clean_lang("AR") == "ar"
+    assert clean_lang("english") == "all"
+    assert clean_lang("\u{e9}") == "all"
+}
+
+test "the server's routes do not collide, and pages come out" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, autopsy.server.Door } {
+        let t = http.TestServer.new()?
+        assert t.get("/healthz").status == 200
+        assert t.get("/style.css").status == 200
+        assert t.get("/nope").status == 404
+    }
+}
+
+test "an engine that rests says so in the JSON" {
+    let v = found_json(Ask { q: "react", only: ["npm"] }, Found { wait: 12 })
+    let _ = std.json.Value.parse(v.clone())?
+    assert v.contains("\"unresponsive_engines\":[[\"npm\",\"resting for 12 more seconds\"]]")
+}

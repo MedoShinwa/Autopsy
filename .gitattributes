@@ -1,0 +1,11 @@
+* text=auto eol=lf
+*.png binary
+*.webp binary
+*.ico binary
+*.ttf binary
+*.mp4 binary
+*.exe binary
+*.AppImage binary
+# The programs and the film do not count as source code.
+release/** linguist-generated
+media/** linguist-documentation

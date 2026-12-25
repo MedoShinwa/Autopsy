@@ -1,0 +1,349 @@
+/// The surface of the moving blood: particles become a smooth density on a finer grid, and rays
+/// walk through that grid. Where nothing moves, the calm surface of `world.blood` takes over.
+namespace film
+
+pub struct Skin {
+    pub on: bool = false
+    nx: u64 = 0
+    ny: u64 = 0
+    nz: u64 = 0
+    d: f32 = 1.0
+    ox: f32 = 0.0
+    oy: f32 = 0.0
+    oz: f32 = 0.0
+    /// 1 at the surface, more inside.
+    data: Vec<f32> = []
+    /// How much each column moves, 0 to 1.
+    pub stir: Vec<f32> = []
+    mask: Vec<f32> = []
+    /// 0 empty or calm, 1 look closer, 2 solid blood. One per 8x8x8 points.
+    blocks: Vec<u8> = []
+    qx: u64 = 0
+    qy: u64 = 0
+    qz: u64 = 0
+    parts: Vec<Tally> = []
+    /// Drops that are too small for the grid: place and size in world units.
+    pub drops: Vec<Drop> = []
+}
+
+@derive(Copy)
+pub struct Drop {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub r: f32
+    pub u: f32
+    pub v: f32
+    pub w: f32
+}
+
+priv const FINE: u64 = 2
+priv const BLOCK: u64 = 8
+
+pub fn Skin.for_pool(p: Pool) -> Skin {
+    let nx = p.nx * FINE
+    let ny = p.ny * FINE
+    let nz = p.nz * FINE
+    let n = nx * ny * nz
+    let s = Skin {
+        on: true, nx, ny, nz, d: p.dx / FINE.to_f32(), ox: p.ox, oy: p.oy, oz: p.oz, data: zeros(n), stir: zeros(p.nx * p.nz), mask: zeros(p.nx * p.nz),
+        qx: nx / BLOCK, qy: ny / BLOCK, qz: nz / BLOCK,
+    }
+    s.blocks = [0 for _ in 0..s.qx * s.qy * s.qz]
+    for _ in 0..2u64 { s.parts.push(Tally { u: zeros(n), v: [], w: [], n: [] }) }
+    s
+}
+
+/// `calm`: the scene that gives the height of the resting surface.
+pub fn Skin.build(mut s: Skin, p: Pool, calm: Scene, fields: [Field]) needs { std.tasks.Tasks } {
+    s.watch(p)
+    let sx = p.nx + 1
+    let slab = sx * (p.ny + 1)
+    // Cells far from any air need no particles: they are full.
+    let deep: Vec<u8> = [0 for _ in 0..p.crowd.len()]
+    let crowd: [f32] = p.crowd
+    let kind: [u8] = p.kind
+    std.tasks.par_for_chunks_mut<u8>(mut deep.items.view_of_mut(), slab, { k: u64, mut c: [u8] =>
+        if k < 2 || k + 2 > p.nz { return }
+        for j in 2..p.ny - 1 { for i in 2..p.nx - 1 {
+            let q = k * slab + j * sx + i
+            if kind[q] == 0 { continue }
+            let full = true
+            for a in 0..3u64 { for b in 0..5u64 { for e in 0..3u64 {
+                let m = q + a * slab + b * sx + e - slab - sx * 2 - 1
+                if j + b >= 2 && j + b < p.ny + 2 && kind[m] == 0 { full = false }
+            } } }
+            if full { c[j * sx + i] = 1 }
+        } }
+    })
+    let nx = s.nx
+    let ny = s.ny
+    let nz = s.nz
+    let f = FINE.to_f32()
+    let half = (p.grains.len() + 1) / 2
+    let grains: [Grain] = p.grains
+    let deeps: [u8] = deep
+    // Radius of a particle's influence in fine cells.
+    let reach: f32 = 2.95
+    std.tasks.par_for_chunks_mut<Tally>(mut s.parts.items.view_of_mut(), 1, { c: u64, mut one: [Tally] =>
+        for t in mut one {
+            for i in 0..t.u.len() { t.u[i] = 0.0 }
+            for q in c * half..std.num.min((c + 1) * half, grains.len()) {
+                let g = grains[q]
+                if deeps[(g.z.to_u64() * (slab / sx) + g.y.to_u64()) * sx + g.x.to_u64()] != 0 { continue }
+                let x = g.x * f
+                let y = g.y * f
+                let z = g.z * f
+                let i0 = most(x - reach, 0.0).to_u64()
+                let j0 = most(y - reach, 0.0).to_u64()
+                let k0 = most(z - reach, 0.0).to_u64()
+                for k in k0..std.num.min(k0 + 6, nz) {
+                    let ez = k.to_f32() + 0.5 - z
+                    for j in j0..std.num.min(j0 + 6, ny) {
+                        let ey = j.to_f32() + 0.5 - y
+                        let ea = ez * ez + ey * ey
+                        if ea > reach * reach { continue }
+                        let row = (k * ny + j) * nx
+                        for i in i0..std.num.min(i0 + 6, nx) {
+                            let ex = i.to_f32() + 0.5 - x
+                            let w = 1.0 - (ea + ex * ex) / (reach * reach)
+                            if w > 0.0 { t.u[row + i] += w * w * w }
+                        }
+                    }
+                }
+            }
+        }
+    })
+    let a: [f32] = s.parts[0].u
+    let b: [f32] = s.parts[1].u
+    let mask: [f32] = s.mask
+    let d = s.d
+    let gx = s.ox
+    let gy = s.oy
+    let gz = s.oz
+    // Half the density of a full pool counts as the surface.
+    let whole = 8.0 / (f * f * f) * 0.6383 * reach * reach * reach
+    let iso = 1.0 / (whole * 0.46)
+    let pnx = p.nx
+    std.tasks.par_for_chunks_mut<f32>(mut s.data.items.view_of_mut(), nx * ny, { k: u64, mut c: [f32] =>
+        for i in 0..nx {
+            let m = mask[k / FINE * pnx + i / FINE]
+            let level: f32 = 0.0
+            if m < 0.999 {
+                let at = calm.surface(gx + (i.to_f32() + 0.5) * d, gz + (k.to_f32() + 0.5) * d, 6.0)
+                level = (vx(at) - gy) / d
+            }
+            for j in 0..ny {
+                let q = j * nx + i
+                // Thin sheets in the air count a little more, so they hold together.
+                let boost = 1.0 + 0.75 * step(0.10, 0.35, gy + j.to_f32() * d)
+                let own = if deeps[(k / FINE * (slab / sx) + j / FINE) * sx + i / FINE] != 0 { 2.0 } else { least((a[k * nx * ny + q] + b[k * nx * ny + q]) * iso * boost, 2.0) }
+                let still = keep((level - j.to_f32() - 0.5) * 0.42 + 1.0, 0.0, 2.0)
+                c[q] = mix(still, own, m)
+            }
+        }
+    })
+    s.soften()
+    s.soften()
+    let data: [f32] = s.data
+    let qx = s.qx
+    let qy = s.qy
+    std.tasks.par_for_chunks_mut<u8>(mut s.blocks.items.view_of_mut(), qx * qy, { bk: u64, mut c: [u8] =>
+        for bj in 0..qy { for bi in 0..qx {
+            let lo: f32 = 10.0
+            let hi: f32 = 0.0
+            let moved: f32 = 0.0
+            for k in bk * BLOCK..std.num.min(bk * BLOCK + BLOCK + 1, nz) {
+                for i in bi * BLOCK..std.num.min(bi * BLOCK + BLOCK + 1, nx) { moved = most(moved, mask[k / FINE * pnx + i / FINE]) }
+                for j in bj * BLOCK..std.num.min(bj * BLOCK + BLOCK + 1, ny) {
+                    let row = (k * ny + j) * nx
+                    for i in bi * BLOCK..std.num.min(bi * BLOCK + BLOCK + 1, nx) { let v = data[row + i]; lo = least(lo, v); hi = most(hi, v) }
+                }
+            }
+            c[bj * qx + bi] = if moved < 0.004 || hi < 1.0 { 0 } else if lo > 1.0 { 2 } else { 1 }
+        } }
+    })
+    s.spray(p, calm.bodies, fields)
+}
+
+/// Takes the grain of single particles out of the surface.
+fn Skin.soften(mut s: Skin) needs { std.tasks.Tasks } {
+    let nx = s.nx
+    let slab = s.nx * s.ny
+    let n = s.data.len()
+    let old = std.mem.replace(mut s.parts[0].u, [])
+    std.tasks.par_for_chunks_mut<f32>(mut old.items.view_of_mut(), slab, { k: u64, mut c: [f32] =>
+        let d: [f32] = s.data
+        for i in 0..c.len() {
+            let q = k * slab + i
+            c[i] = if q < slab || q + slab >= n { d[q] } else {
+                // Eight neighbours in a cube and the point itself: soft, and quick.
+                let v = d[q] * 0.34 + (d[q - 1] + d[q + 1] + d[q - nx] + d[q + nx] + d[q - slab] + d[q + slab]) * 0.11
+                v
+            }
+        }
+    })
+    s.parts[0].u = std.mem.replace(mut s.data, move old)
+}
+
+/// Keeps track of which columns move.
+fn Skin.watch(mut s: Skin, p: Pool) {
+    let now = zeros(p.nx * p.nz)
+    let rest = (0.0 - p.oy) / p.dx
+    for g in p.grains {
+        if g.y < rest - 5.0 { continue }
+        let q = g.z.to_u64() * p.nx + g.x.to_u64()
+        let speed = (g.u * g.u + g.v * g.v + g.w * g.w).sqrt() * p.dx
+        let up = most(g.y - rest - 0.9, 0.0) * 0.8
+        now[q] = most(now[q], least(speed * 2.2 - 0.30 + up, 2.0))
+    }
+    for i in 0..now.len() { s.stir[i] = most(s.stir[i] * 0.985 - 0.001, least(now[i], 1.0)) }
+    // Spread it a little so the change from calm to moving is soft.
+    let wide: u64 = 6
+    let from = s.stir.clone()
+    let to = zeros(from.len())
+    for _ in 0..2u64 {
+        for k in 0..p.nz { for i in 0..p.nx {
+            let sum: f32 = 0.0
+            for e in 0..wide * 2 + 1 { let c = std.num.min(std.num.max(i + e, wide) - wide, p.nx - 1); sum += from[k * p.nx + c] }
+            to[k * p.nx + i] = sum / (wide * 2 + 1).to_f32()
+        } }
+        for k in 0..p.nz { for i in 0..p.nx {
+            let sum: f32 = 0.0
+            for e in 0..wide * 2 + 1 { let c = std.num.min(std.num.max(k + e, wide) - wide, p.nz - 1); sum += to[c * p.nx + i] }
+            from[k * p.nx + i] = sum / (wide * 2 + 1).to_f32()
+        } }
+    }
+    for k in 0..p.nz { for i in 0..p.nx {
+        let edge = std.num.min(std.num.min(i, p.nx - 1 - i), std.num.min(k, p.nz - 1 - k)).to_f32()
+        s.mask[k * p.nx + i] = step(0.02, 0.22, from[k * p.nx + i]) * step(4.0, 16.0, edge)
+    } }
+}
+
+/// Collects single drops in the air.
+fn Skin.spray(mut s: Skin, p: Pool, solids: Vec<Body>, fields: [Field]) {
+    s.drops.clear()
+    let f = FINE.to_f32()
+    let i: u64 = 0
+    for g in p.grains {
+        i += 1
+        if g.y * p.dx + p.oy < 0.14 { continue }
+        if s.mask[g.z.to_u64() * p.nx + g.x.to_u64()] < 0.97 { continue }
+        let v = s.near((g.x * f), (g.y * f), (g.z * f))
+        if v > 0.55 || grain(i.to_i32(), 4, 9) > 0.55 { continue }
+        // A film on something solid is not a drop.
+        let at = vec(g.x * p.dx + p.ox, g.y * p.dx + p.oy, g.z * p.dx + p.oz)
+        let film = false
+        for b in solids {
+            let l = times(b.turn.into(at - b.at), 1.0 / b.size)
+            if (vx(l) - b.cx).abs() < b.hx + 0.1 && (vy(l) - b.cy).abs() < b.hy + 0.1 && vz(l).abs() < b.thick + 0.1 && shape_at(fields[b.field], b, l) * b.size < p.dx * 1.6 { film = true }
+        }
+        if film { continue }
+        let r = 0.065 * (0.10 + 0.22 * v + 0.42 * grain(i.to_i32(), 3, 9) * grain(i.to_i32(), 5, 9))
+        s.drops.push(Drop { x: g.x * p.dx + p.ox, y: g.y * p.dx + p.oy, z: g.z * p.dx + p.oz, r, u: g.u * p.dx, v: g.v * p.dx, w: g.w * p.dx })
+    }
+}
+
+/// Density between grid points; the place is in fine cells.
+@inline
+fn Skin.near(s: Skin, x: f32, y: f32, z: f32) -> f32 {
+    let a = keep(x - 0.5, 0.0, (s.nx - 2).to_f32())
+    let b = keep(y - 0.5, 0.0, (s.ny - 2).to_f32())
+    let c = keep(z - 0.5, 0.0, (s.nz - 2).to_f32())
+    pick(s.data, s.nx, s.nx * s.ny, a, b, c)
+}
+
+@derive(Copy)
+pub struct Splash {
+    /// Less than 0: no hit.
+    pub t: f32
+    pub n: simd<f32, 4>
+    /// 0 for a thin sheet, 1 for deep blood.
+    pub body: f32
+}
+
+/// Walks along a ray through the moving part. `calm` is where the ray meets the resting surface, or -1.
+pub fn Skin.meet(s: Skin, o: simd<f32, 4>, d: simd<f32, 4>, far: f32, coarse: f32) -> Splash {
+    let none = Splash { t: -1.0, n: vec(0.0, 1.0, 0.0), body: 1.0 }
+    let k = 1.0 / s.d
+    let p = times(o - vec(s.ox, s.oy, s.oz), k)
+    let ex = (s.qx * BLOCK).to_f32() - 0.01
+    let ey = (s.qy * BLOCK).to_f32() - 0.01
+    let ez = (s.qz * BLOCK).to_f32() - 0.01
+    let ix = 1.0 / (if vx(d).abs() < 0.00001 { 0.00001 } else { vx(d) })
+    let iy = 1.0 / (if vy(d).abs() < 0.00001 { 0.00001 } else { vy(d) })
+    let iz = 1.0 / (if vz(d).abs() < 0.00001 { 0.00001 } else { vz(d) })
+    let ax = (0.0 - vx(p)) * ix
+    let bx = (ex - vx(p)) * ix
+    let ay = (0.0 - vy(p)) * iy
+    let by = (ey - vy(p)) * iy
+    let az = (0.0 - vz(p)) * iz
+    let bz = (ez - vz(p)) * iz
+    let t = most(most(least(ax, bx), least(ay, by)), most(least(az, bz), 0.0)) + 0.01
+    let end = least(least(most(ax, bx), most(ay, by)), least(most(az, bz), far * k))
+    let big = BLOCK.to_f32()
+    let guard: u64 = 0
+    while t < end && guard < 600 {
+        guard += 1
+        let q = p + times(d, t)
+        let i = keep(vx(q), 0.0, ex)
+        let j = keep(vy(q), 0.0, ey)
+        let l = keep(vz(q), 0.0, ez)
+        let bi = i.to_u64() / BLOCK
+        let bj = j.to_u64() / BLOCK
+        let bk = l.to_u64() / BLOCK
+        let what = s.blocks[(bk * s.qy + bj) * s.qx + bi]
+        // Where this block ends.
+        let x1 = ((if ix > 0.0 { bi + 1 } else { bi }).to_f32() * big - vx(p)) * ix
+        let y1 = ((if iy > 0.0 { bj + 1 } else { bj }).to_f32() * big - vy(p)) * iy
+        let z1 = ((if iz > 0.0 { bk + 1 } else { bk }).to_f32() * big - vz(p)) * iz
+        let out = least(least(least(x1, y1), z1), end) + 0.01
+        if what == 0 { t = most(out, t + 0.01); continue }
+        let last = s.near(vx(q), vy(q), vz(q))
+        if last >= 1.0 { return s.touch(p, d, t, k) }
+        while t < out {
+            // Longer steps where the density is still low.
+            let jump = coarse * (0.55 + 1.1 * (1.0 - last))
+            t += jump
+            let e = p + times(d, t)
+            let v = s.near(vx(e), vy(e), vz(e))
+            if v >= 1.0 {
+                let lo = t - jump
+                let hi = t
+                for _ in 0..5 {
+                    let m = (lo + hi) * 0.5
+                    let c = p + times(d, m)
+                    if s.near(vx(c), vy(c), vz(c)) >= 1.0 { hi = m } else { lo = m }
+                }
+                return s.touch(p, d, hi, k)
+            }
+            last = v
+        }
+    }
+    none
+}
+
+fn Skin.touch(s: Skin, p: simd<f32, 4>, d: simd<f32, 4>, t: f32, k: f32) -> Splash {
+    let c = p + times(d, t)
+    let x = vx(c)
+    let y = vy(c)
+    let z = vz(c)
+    let h: f32 = 1.7
+    let n = vec(s.near(x - h, y, z) - s.near(x + h, y, z), s.near(x, y - h, z) - s.near(x, y + h, z), s.near(x, y, z - h) - s.near(x, y, z + h))
+    let m = unit(n)
+    // How much blood lies behind the surface.
+    let a = c - times(m, 3.0)
+    let b = c - times(m, 7.0)
+    let body = sat((s.near(vx(a), vy(a), vz(a)) + s.near(vx(b), vy(b), vz(b)) - 0.7) / 3.0)
+    Splash { t: t / k, n: m, body }
+}
+
+/// How much the surface at a place has moved, 0 to 1.
+pub fn Skin.moved(s: Skin, x: f32, z: f32) -> f32 {
+    let i = (x - s.ox) / s.d / FINE.to_f32()
+    let k = (z - s.oz) / s.d / FINE.to_f32()
+    let w = s.nx / FINE
+    let h = s.nz / FINE
+    if i < 0.0 || k < 0.0 || i >= w.to_f32() || k >= h.to_f32() { return 0.0 }
+    s.mask[k.to_u64() * w + i.to_u64()]
+}

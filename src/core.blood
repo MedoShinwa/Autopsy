@@ -1,0 +1,244 @@
+/// The words every other file uses: what was asked, what came back, and why an engine failed.
+namespace autopsy
+
+pub const VERSION: str = "1.0.0"
+pub const SOURCE_NAME: str = "Autopsy"
+
+@derive(Copy, Eq, Show, Hash)
+pub enum Category { General, Images, Videos, News, It, Science, Music, Map, Files, Social }
+
+pub const CATEGORIES: [(Category, str, str); 10] = [
+    (.General, "general", "Web"), (.Images, "images", "Images"), (.Videos, "videos", "Videos"), (.News, "news", "News"),
+    (.It, "it", "Code"), (.Science, "science", "Science"), (.Music, "music", "Music"), (.Map, "map", "Map"),
+    (.Files, "files", "Files"), (.Social, "social media", "Social"),
+]
+
+/// The name SearXNG clients use for `c`.
+pub fn Category.slug(c: Category) -> str {
+    for (one, slug, _) in CATEGORIES { if one == c { return slug.clone() } }
+    "general"
+}
+
+pub fn Category.label(c: Category) -> str {
+    for (one, _, label) in CATEGORIES { if one == c { return label.clone() } }
+    "Web"
+}
+
+/// Reads a category name. Unknown names mean the web, as they do in SearXNG.
+pub fn Category.parse(s: str) -> Category {
+    let want = std.text.ascii_lower_str(s.trim())
+    for (one, slug, _) in CATEGORIES { if want == slug { return one } }
+    match want {
+        "image" => .Images
+        "video" => .Videos
+        "code" | "packages" | "repos" => .It
+        "social" | "social_media" => .Social
+        "paper" | "papers" | "scientific publications" => .Science
+        _ => .General
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Since { Any, Day, Week, Month, Year }
+
+pub fn Since.slug(s: Since) -> str {
+    match s { .Any => "", .Day => "day", .Week => "week", .Month => "month", .Year => "year" }
+}
+
+pub fn Since.parse(s: str) -> Since {
+    match s { "day" => .Day, "week" => .Week, "month" => .Month, "year" => .Year, _ => .Any }
+}
+
+pub fn Since.days(s: Since) -> u64 {
+    match s { .Any => 0, .Day => 1, .Week => 7, .Month => 30, .Year => 365 }
+}
+
+/// One search, already cleaned up.
+@derive(Eq, Show)
+pub struct Ask {
+    pub q: str
+    pub category: Category = .General
+    /// From 1.
+    pub page: u64 = 1
+    /// 0 off, 1 moderate, 2 strict.
+    pub safe: u64 = 1
+    pub since: Since = .Any
+    /// `all`, `en` or `en-GB`.
+    pub lang: str = "all"
+    /// Engine names to use instead of the category's own choice.
+    pub only: Vec<str> = []
+    /// Engine names never to use.
+    pub skip: Vec<str> = []
+}
+
+/// The two-letter language, or `en` when any will do.
+pub fn Ask.lang2(a: Ask) -> str { if a.lang == "all" || a.lang.len() < 2 { "en" } else { autopsy.net.cut(a.lang, 0, 2) } }
+
+/// The two-letter country in upper case, or `""`.
+pub fn Ask.country(a: Ask) -> str { if a.lang.len() == 5 { autopsy.net.cut(a.lang, 3, 5) } else { "" } }
+
+/// A key that is equal exactly when two searches may share an answer.
+pub fn Ask.key(a: Ask) -> str {
+    let only = std.text.join(a.only, ",")
+    let skip = std.text.join(a.skip, ",")
+    "${a.category.slug()}|${a.page}|${a.safe}|${a.since.slug()}|${a.lang}|$only|$skip|${std.text.lower(a.q)}"
+}
+
+/// One result from one engine.
+@derive(Eq, Show)
+pub struct Hit {
+    pub url: str = ""
+    pub title: str = ""
+    pub text: str = ""
+    /// A small picture, when the engine sent one.
+    pub thumb: str = ""
+    /// The full picture, for image results.
+    pub image: str = ""
+    /// As the engine wrote it, or an ISO date.
+    pub date: str = ""
+    /// Extra facts such as "12:03" or "431 stars".
+    pub note: str = ""
+}
+
+/// A short encyclopedia entry shown beside the results.
+@derive(Eq, Show)
+pub struct Card {
+    pub title: str
+    pub text: str
+    pub url: str
+    pub image: str = ""
+}
+
+/// Everything one engine answered.
+pub struct Drawn {
+    pub hits: Vec<Hit> = []
+    pub suggestions: Vec<str> = []
+    pub card: Option<Card> = .None
+}
+
+/// Why an engine gave nothing. The kind decides how long it rests.
+@derive(Copy, Eq, Show)
+pub enum Clot {
+    /// Too many requests. `after` is the server's own `Retry-After` in seconds, or 0.
+    Limited { after: u64 }
+    Captcha
+    Denied
+    Timeout
+    Network
+    /// It answered, but not in a form this version understands.
+    Changed
+    /// Its proxy failed, so the engine is not to blame.
+    Route
+}
+
+/// What SearXNG clients and people read.
+pub fn Clot.words(c: Clot) -> str {
+    match c {
+        .Limited(_) => "too many requests"
+        .Captcha => "CAPTCHA"
+        .Denied => "access denied"
+        .Timeout => "timeout"
+        .Network => "network error"
+        .Changed => "unreadable answer"
+        .Route => "proxy error"
+    }
+}
+
+@derive(Eq, Show)
+pub struct Failed { pub why: Clot, pub detail: str = "" }
+
+/// Cuts `s` to at most `max` characters' worth of bytes on a character boundary, with an ellipsis.
+pub fn clip(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let at = s.floor_char_boundary(max)
+    let cut = autopsy.net.cut(s, 0, at)
+    "${cut.trim()}\u{2026}"
+}
+
+/// `text` percent-encoded for a query string, with `+` for spaces.
+pub fn form(text: str) -> str {
+    let out: str = ""
+    std.url.encode_form(mut out, text)
+    out
+}
+
+/// `from .. to` between the first `open` and the next `close` in `s`, or `""`.
+pub fn between(s: str, open: str, close: str) -> str {
+    let a = s.find(open) ?? { return "" }
+    let from = a + open.len()
+    let b = s.find_from(close, from) ?? { return "" }
+    autopsy.net.cut(s, from, b)
+}
+
+/// Whether `url` is an ordinary web address that is safe to put in a link.
+pub fn is_web_url(url: str) -> bool {
+    if !(url.starts_with("https://") || url.starts_with("http://")) || url.len() > 4096 { return false }
+    let bs: [u8] = url
+    for b in bs { if b <= 32 || b == '"' || b == '<' || b == '>' || b == 127 { return false } }
+    true
+}
+
+/// `https://www.example.com:443/a` gives `example.com`.
+pub fn host_of(url: str) -> str {
+    let from = (url.find("://") ?? { return "" }) + 3
+    let bs: [u8] = url
+    let to = from
+    while to < bs.len() && bs[to] != '/' && bs[to] != '?' && bs[to] != '#' { to += 1 }
+    let host = autopsy.net.cut(url, from, to)
+    let at = host.find("@") ?? host.len()
+    if at < host.len() { host = autopsy.net.cut(host, at + 1, host.len()) }
+    let colon = host.find(":") ?? host.len()
+    host = std.text.ascii_lower_str(autopsy.net.cut(host, 0, colon))
+    if host.starts_with("www.") { autopsy.net.cut(host, 4, host.len()) } else { host }
+}
+
+priv const TRACKERS: [str; 12] = ["fbclid", "gclid", "msclkid", "dclid", "yclid", "igshid", "mc_cid", "mc_eid", "ref_src", "srsltid", "_hsenc", "_hsmi"]
+
+/// `url` without tracking parameters and fragment noise. What people are sent to.
+pub fn clean_url(url: str) -> str {
+    let q = url.find("?") ?? { return url.clone() }
+    let hash = url.find_from("#", q) ?? url.len()
+    let kept: str = ""
+    for part in autopsy.net.cut(url, q + 1, hash).split("&") {
+        let eq = part.find("=") ?? part.len()
+        let name = std.text.ascii_lower_str(autopsy.net.cut(part, 0, eq))
+        if part.is_empty() || name.starts_with("utm_") { continue }
+        let tracked = false
+        for t in TRACKERS { if name == t { tracked = true } }
+        if tracked { continue }
+        if !kept.is_empty() { kept.push("&") }
+        kept.push(part)
+    }
+    let base = autopsy.net.cut(url, 0, q)
+    let tail = autopsy.net.cut(url, hash, url.len())
+    if kept.is_empty() { "$base$tail" } else { "$base?$kept$tail" }
+}
+
+/// What two addresses of the same page have in common.
+pub fn same_page_key(url: str) -> str {
+    let clean = clean_url(url)
+    let mark = (clean.find("://") ?? { return clean }) + 3
+    let path_at = clean.find_from("/", mark) ?? clean.len()
+    let path = autopsy.net.cut(clean, path_at, clean.len())
+    let hash = path.find("#") ?? path.len()
+    path = autopsy.net.cut(path, 0, hash)
+    while path.ends_with("/") { path = autopsy.net.cut(path, 0, path.len() - 1) }
+    let host = host_of(clean)
+    for pre in ["m.", "mobile.", "amp."] {
+        if host.starts_with(pre) && host.len() > pre.len() + 3 { host = autopsy.net.cut(host, pre.len(), host.len()) }
+    }
+    "$host$path"
+}
+
+/// A language as `all`, `en` or `en-GB`. Anything else means all.
+pub fn clean_lang(s: str) -> str {
+    let t = s.trim().replace("_", "-")
+    let bs: [u8] = t
+    if !(bs.len() == 2 || bs.len() == 5) { return "all" }
+    for i in 0..bs.len() {
+        let letter = (bs[i] >= 'a' && bs[i] <= 'z') || (bs[i] >= 'A' && bs[i] <= 'Z')
+        if i == 2 { if bs[i] != '-' { return "all" } } else if !letter { return "all" }
+    }
+    let l = std.text.ascii_lower_str(autopsy.net.cut(t, 0, 2))
+    if bs.len() == 2 { l } else { "$l-${std.text.upper(autopsy.net.cut(t, 3, 5))}" }
+}

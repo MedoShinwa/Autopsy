@@ -1,0 +1,111 @@
+/// Small vector and curve helpers. A vector is three floats in a SIMD register; the fourth stays 0.
+namespace film
+
+@inline(always) pub fn vec(x: f32, y: f32, z: f32) -> simd<f32, 4> { std.simd.f32x4.from_array([x, y, z, 0.0]) }
+@inline(always) pub fn all3(x: f32) -> simd<f32, 4> { std.simd.f32x4.from_array([x, x, x, 0.0]) }
+@inline(always) pub fn vx(v: simd<f32, 4>) -> f32 { std.simd.f32x4.lane(v, 0) }
+@inline(always) pub fn vy(v: simd<f32, 4>) -> f32 { std.simd.f32x4.lane(v, 1) }
+@inline(always) pub fn vz(v: simd<f32, 4>) -> f32 { std.simd.f32x4.lane(v, 2) }
+@inline(always) pub fn dot(a: simd<f32, 4>, b: simd<f32, 4>) -> f32 { let c = a * b; vx(c) + vy(c) + vz(c) }
+@inline(always) pub fn times(v: simd<f32, 4>, k: f32) -> simd<f32, 4> { v * std.simd.f32x4.splat(k) }
+@inline(always) pub fn length(v: simd<f32, 4>) -> f32 { dot(v, v).sqrt() }
+@inline(always) pub fn unit(v: simd<f32, 4>) -> simd<f32, 4> { times(v, 1.0 / (dot(v, v) + 0.000000000001).sqrt()) }
+@inline(always) pub fn mix3(a: simd<f32, 4>, b: simd<f32, 4>, t: f32) -> simd<f32, 4> { a + times(b - a, t) }
+@inline(always) pub fn mirror(d: simd<f32, 4>, n: simd<f32, 4>) -> simd<f32, 4> { d - times(n, 2.0 * dot(d, n)) }
+
+pub fn cross(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> {
+    vec(vy(a) * vz(b) - vz(a) * vy(b), vz(a) * vx(b) - vx(a) * vz(b), vx(a) * vy(b) - vy(a) * vx(b))
+}
+
+@inline(always) pub fn least(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+@inline(always) pub fn most(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+@inline(always) pub fn keep(x: f32, lo: f32, hi: f32) -> f32 { if x < lo { lo } else if x > hi { hi } else { x } }
+@inline(always) pub fn sat(x: f32) -> f32 { keep(x, 0.0, 1.0) }
+@inline(always) pub fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+/// 0 before `a`, 1 after `b`, smooth in between.
+@inline(always) pub fn step(a: f32, b: f32, x: f32) -> f32 {
+    let t = sat((x - a) / (b - a))
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// The same with no kink in the acceleration either: for cameras.
+pub fn glide(a: f32, b: f32, x: f32) -> f32 {
+    let t = sat((x - a) / (b - a))
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+/// Rotation as three rows. `turn` gives x, y and z in that order.
+@derive(Copy)
+pub struct Turn {
+    pub x: simd<f32, 4>
+    pub y: simd<f32, 4>
+    pub z: simd<f32, 4>
+}
+
+pub fn Turn.none() -> Turn { Turn { x: vec(1.0, 0.0, 0.0), y: vec(0.0, 1.0, 0.0), z: vec(0.0, 0.0, 1.0) } }
+
+/// Columns are the local axes seen from the world.
+pub fn Turn.new(ax: f32, ay: f32, az: f32) -> Turn {
+    let (sx, cx) = ax.sin_cos()
+    let (sy, cy) = ay.sin_cos()
+    let (sz, cz) = az.sin_cos()
+    Turn {
+        x: vec(cy * cz, sx * sy * cz - cx * sz, cx * sy * cz + sx * sz),
+        y: vec(cy * sz, sx * sy * sz + cx * cz, cx * sy * sz - sx * cz),
+        z: vec(0.0 - sy, sx * cy, cx * cy),
+    }
+}
+
+/// From local to world.
+@inline(always) pub fn Turn.out(m: Turn, v: simd<f32, 4>) -> simd<f32, 4> { vec(dot(m.x, v), dot(m.y, v), dot(m.z, v)) }
+
+/// From world to local.
+@inline(always) pub fn Turn.into(m: Turn, v: simd<f32, 4>) -> simd<f32, 4> { times(m.x, vx(v)) + times(m.y, vy(v)) + times(m.z, vz(v)) }
+
+/// Rotation about a world axis applied after `m`.
+pub fn Turn.spun(m: Turn, w: simd<f32, 4>) -> Turn {
+    let t = Turn.new(vx(w), vy(w), vz(w))
+    let c0 = t.out(vec(vx(m.x), vx(m.y), vx(m.z)))
+    let c1 = t.out(vec(vy(m.x), vy(m.y), vy(m.z)))
+    let c2 = t.out(vec(vz(m.x), vz(m.y), vz(m.z)))
+    Turn { x: vec(vx(c0), vx(c1), vx(c2)), y: vec(vy(c0), vy(c1), vy(c2)), z: vec(vz(c0), vz(c1), vz(c2)) }
+}
+
+// Noise.
+
+/// A number from 0 to 1 for each whole point.
+@inline(always) @overflow(wrap)
+pub fn grain(x: i32, y: i32, z: i32) -> f32 {
+    let h: u32 = (x.cast_unsigned() * 374761393) ^ (y.cast_unsigned() * 668265263) ^ (z.cast_unsigned() * 2147483647)
+    let a = (h ^ (h >> 13)) * 1274126177
+    ((a ^ (a >> 16)) & 0xFFFFFF).to_f32() * 0.000000059604645
+}
+
+/// Smooth noise from -1 to 1, with its slope: (value, d/dx, d/dy).
+pub fn swell(x: f32, y: f32, layer: i32) -> simd<f32, 4> {
+    let fx = x.floor()
+    let fy = y.floor()
+    let u = x - fx
+    let v = y - fy
+    let i = fx.to_i32()
+    let j = fy.to_i32()
+    let a = grain(i, j, layer)
+    let b = grain(i + 1, j, layer)
+    let c = grain(i, j + 1, layer)
+    let d = grain(i + 1, j + 1, layer)
+    let su = u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
+    let sv = v * v * v * (v * (v * 6.0 - 15.0) + 10.0)
+    let du = 30.0 * u * u * (u * (u - 2.0) + 1.0)
+    let dv = 30.0 * v * v * (v * (v - 2.0) + 1.0)
+    let k = a - b - c + d
+    vec(2.0 * (a + (b - a) * su + (c - a) * sv + k * su * sv) - 1.0, 2.0 * du * ((b - a) + k * sv), 2.0 * dv * ((c - a) + k * su))
+}
+
+/// Smooth noise from 0 to 1 along a line: for hand-held cameras and flicker.
+pub fn wander(t: f32, seed: i32) -> f32 {
+    let f = t.floor()
+    let u = t - f
+    let i = f.to_i32()
+    mix(grain(i, seed, 7), grain(i + 1, seed, 7), u * u * u * (u * (u * 6.0 - 15.0) + 10.0))
+}

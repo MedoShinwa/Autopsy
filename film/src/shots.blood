@@ -1,0 +1,581 @@
+/// The film, shot by shot. `Film.scene` answers what the world looks like at a moment.
+namespace film
+
+pub struct Film {
+    pub fields: Vec<Field> = []
+    names: Map<str, u64> = Map.new()
+    big: Font
+    thin: Font
+    mark: Font
+    beats: Vec<Beat>
+    word: Block
+    logo: u64 = 0
+    /// Typed lines: first field, number of letters, width.
+    title: Typed = Typed {}
+    line: Typed = Typed {}
+    /// The moving blood of the shot that is running, and its clock.
+    pool: Pool
+    pub skin: Skin = Skin {}
+    clock: f32 = 0.0
+    shot: u64 = 0
+    fallen: f32 = 0.0
+    speed: f32 = 0.0
+    spun: f32 = 0.0
+    hits: Vec<f32> = []
+    /// Size of a cell of the moving blood.
+    pub cell: f32
+}
+
+pub fn Film.open(cell: f32) -> Film needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let big = Font.read(std.sys.Fs.read("fonts/caslon.ttf")?)
+    let thin = Font.read(std.sys.Fs.read("fonts/caslon-light.ttf")?)
+    let mark = Font.read(std.sys.Fs.read("fonts/grenze.ttf")?)
+    let f = Film { big, thin, mark, beats: beats(), pool: Pool.none(), word: Block {}, cell }
+    for s in ["LESS RAM", "LESS CPU", "NO CONTAINER", "AI AGENTS", "MEMORY", "CPU PER SEARCH", "START-UP", "DISK SPACE", "95 MB", "5 MB", "8.6 ms", "1.6 ms", "540 ms", "5 ms", "161 MB", "4 MB", "add-on", "built in", "37 ENGINES", "NO PYTHON", "ONE FILE", "MCP", "JSON", "WINDOWS", "LINUX", "MADE IN BLOOD"] {
+        f.names.insert(s.clone(), f.fields.len())
+        f.fields.push(f.big.text(s, 0.025).field(190.0))
+    }
+    for s in ["5 MB instead of 95 MB", "1.6 ms per search instead of 8.6 ms", "One small file. Nothing to install.", "Works out of the box with", "SearXNG", "Autopsy", "After the same searches", "Same computer, same searches", "From start to first page", "The program and its packages"] {
+        f.names.insert(s.clone(), f.fields.len())
+        f.fields.push(f.thin.text(s, 0.03).field(120.0))
+    }
+    f.word = f.big.block("SearXNG", 0.03, 1.5, 0.24, mut f.fields)
+    f.logo = f.fields.len()
+    f.fields.push(mark_shape().field(240.0))
+    f.title = f.mark.typed("Autopsy", 0.012, 200.0, mut f.fields)
+    f.line = f.thin.typed("Your new metasearch engine for Windows and Linux.", 0.03, 120.0, mut f.fields)
+    f
+}
+
+/// A line of text standing up, centred on `x`, with its baseline at `y`.
+fn Film.stand(f: Film, s: str, x: f32, y: f32, z: f32, size: f32, color: simd<f32, 4>, power: f32) -> Sign {
+    // A word that is not in the list stops the film: better than showing the wrong one.
+    let i = f.names.get_cloned(s) ?? f.fields.len()
+    Sign { field: i, at: vec(x - f.fields[i].wide * size * 0.5, y, z), ax: vec(1.0, 0.0, 0.0), ay: vec(0.0, 1.0, 0.0), size, color, power }
+}
+
+/// Bright at the moment `at`, then settling: how a sign lights up on its beat.
+fn lit(t: f32, at: f32, rest: f32, flash: f32) -> f32 {
+    if t < at - 0.02 { return 0.0 }
+    step(-0.02, 0.05, t - at) * (rest + flash * (0.0 - most(t - at, 0.0) * 3.4).exp())
+}
+
+/// The small unrest of a camera held by hand.
+fn sway(t: f32, k: f32) -> simd<f32, 4> {
+    times(vec(wander(t * 0.7, 1) - 0.5, wander(t * 0.8, 2) - 0.5, wander(t * 0.6, 3) - 0.5), k)
+}
+
+/// A jolt after a hard beat.
+fn jolt(t: f32, at: f32, k: f32) -> simd<f32, 4> {
+    let u = t - at
+    if u < 0.0 || u > 1.2 { return vec(0.0, 0.0, 0.0) }
+    let e = k * (0.0 - u * 5.0).exp()
+    vec(e * (u * 71.0).sin(), e * (u * 83.0 + 1.0).sin(), e * 0.5 * (u * 59.0 + 2.0).sin())
+}
+
+fn Film.pulse_rings(f: Film, t: f32, x: f32, z: f32, k: f32, mut s: Scene) {
+    for b in f.beats {
+        let age = t - b.at
+        if age > 0.0 && age < 3.2 { s.rings.push(Ring { x, z, age, power: b.power * k }) }
+    }
+}
+
+pub fn Film.scene(mut f: Film, t: f32) -> Scene needs { std.tasks.Tasks } {
+    let p = pulse(f.beats, t)
+    // Each of the two shots with moving blood starts with its own pool.
+    let shot: u64 = if t >= HIT && t < SINK { 1 } else if t >= RISE && t < BLACK { 2 } else { 0 }
+    if shot != f.shot {
+        f.shot = shot
+        f.pool = Pool.none()
+        f.skin = Skin {}
+    }
+    if t < SINK { return f.fall(t, p) }
+    if t < FEATURES - 0.03 { return f.sink(t, p) }
+    if t < VERSUS - 0.03 { return f.feature(t, p) }
+    if t < RUSH - 0.03 { return f.versus(t, p) }
+    if t < HUSH { return f.rush(t, p) }
+    if t < RISE { return f.made(t, p) }
+    if t < BLACK { return f.rise(t, p) }
+    f.ending(t)
+}
+
+/// Still pool, a drop, the first beats; then the word falls out of the dark and hits.
+fn Film.fall(mut f: Film, t: f32, p: f32) -> Scene needs { std.tasks.Tasks } {
+    let s = Scene { cam: Cam.look(vec(0.0, 1.0, 5.0), vec(0.0, 0.0, 0.0), 0.0, 48.0), time: t, beat: p * 1.05 + 0.05, lamp: 0.26 + 0.24 * step(FALL - 0.4, HIT - 1.2, t), deep: 1.5, bz: -0.4 }
+    // One drop starts it all.
+    let fell = 5.5 - 0.5 * 9.8 * 0.72 * (t + 0.449) * (t + 0.449)
+    if t < 1.3 && fell > 0.0 { s.skin.drops.push(Drop { x: 0.0, y: fell, z: -0.4, r: 0.055, u: 0.0, v: 0.0, w: 0.0 }) }
+    if t > 1.3 && t < 6.0 { s.rings.push(Ring { x: 0.0, z: -0.4, age: t - 1.3, power: 0.075 }) }
+    f.pulse_rings(t, 0.0, -0.4, 0.022, mut s)
+    // Where the word is before it hits: fast at first, slow at the end.
+    let u = sat((t - FALL) / (HIT - FALL))
+    let d = HIT - FALL
+    let y = hermite(u, 15.5, -6.2 * d, 0.62, -2.55 * d)
+    let ax = hermite(u, 0.45, -0.3 * d, -1.22, -0.27 * d)
+    let ay = hermite(u, -0.75, 0.1 * d, 0.04, 0.06 * d)
+    let az = hermite(u, 0.42, -0.05 * d, 0.10, -0.15 * d)
+    if t < HIT {
+        // A shaft of light where it comes down, and drops that fall with it.
+        let shaft = step(FALL - 1.0, FALL + 0.7, t) * (1.0 - step(HIT - 0.9, HIT, t))
+        if shaft > 0.0 {
+            s.wires.push(Wire { a: vec(0.0, -0.5, -2.4), b: vec(0.0, 26.0, -2.4), r: 2.3, color: vec(1.0, 0.014, 0.02), power: 0.075 * shaft })
+            for i in 0..46i32 {
+                let dy = y + 6.0 * (grain(i, 1, 71) - 0.35) + (t - FALL) * (grain(i, 2, 71) - 0.7)
+                if dy > 0.05 { s.skin.drops.push(Drop { x: (grain(i, 3, 71) - 0.5) * 7.5, y: dy, z: (grain(i, 4, 71) - 0.5) * 3.4, r: 0.012 + 0.045 * grain(i, 5, 71) * grain(i, 6, 71), u: 0.0, v: 0.0, w: 0.0 }) }
+            }
+        }
+        if t > FALL {
+            let turn = Turn.new(ax, ay, az)
+            for i in 0..f.word.bodies.len() { s.bodies.push(Body { at: vec(0.0, y, -0.2) + turn.out(f.word.homes[i]), turn, ..f.word.bodies[i] }) }
+        }
+    } else { f.splash(t, mut s) }
+    // The camera: gliding low, then up to the falling word, down with it, and round the splash.
+    let glide_in = glide(0.0, FALL + 0.6, t)
+    let start = vec(mix(0.9, -1.2, glide_in), mix(0.42, 0.95, glide_in), mix(9.4, 8.6, glide_in))
+    let k = glide(HIT - 1.6, HIT + 0.1, t)
+    let around = glide(HIT, SINK + 0.6, t)
+    let a = mix(-0.40, 0.52, around)
+    let r = mix(7.6, 5.7, around)
+    let (sa, ca) = a.sin_cos()
+    let orbit = vec(sa * r, mix(1.55, 2.2, around), ca * r)
+    let pos = mix3(start, orbit, k)
+    let up = step(FALL - 0.9, FALL + 0.5, t)
+    let look = mix3(vec(0.0, 0.55, -1.5), vec(0.0, most(y * 0.86, 0.75), -0.4), up)
+    let aim = mix3(look, vec(0.0, mix(0.95, 1.15, around), 0.0), step(HIT - 0.5, HIT + 0.2, t))
+    let shake = jolt(t, HIT + 0.12, 0.085)
+    s.cam = Cam.look(pos + sway(t, 0.10) + shake, aim + sway(t + 40.0, 0.07) + shake, mix(0.0, -0.05, k) + 0.09 * around, mix(50.0, 47.0, k))
+    // The strike itself is the hardest flash of all.
+    let since = t - HIT - 0.10
+    if since > 0.0 { s.beat += 1.75 * step(0.0, 0.06, since) * (0.0 - since * 0.62).exp() + 0.26; s.lamp += 0.30 * step(0.0, 0.5, since) }
+    s
+}
+
+/// A curve from `a` with slope `da` to `b` with slope `db`.
+fn hermite(u: f32, a: f32, da: f32, b: f32, db: f32) -> f32 {
+    let v = u * u
+    let w = v * u
+    (2.0 * w - 3.0 * v + 1.0) * a + (w - 2.0 * v + u) * da + (3.0 * v - 2.0 * w) * b + (w - v) * db
+}
+
+fn Film.splash(mut f: Film, t: f32, mut s: Scene) needs { std.tasks.Tasks } {
+    if f.pool.nx == 0 {
+        let pool = Pool.fill(11.0, 7.4, -1.3, 4.6, f.cell)
+        f.skin = Skin.for_pool(pool)
+        f.pool = move pool
+        f.clock = HIT
+        f.fallen = 0.62
+        f.speed = -8.5
+        f.spun = 0.0
+        f.hits = [-1.0 for _ in 0..7]
+    }
+    let pushes: Vec<Push> = []
+    while f.clock < t - 0.0001 {
+        // How fast time runs: slow at the strike, faster later.
+        let rate = mix(0.33, 0.58, step(HIT + 0.9, HIT + 3.0, f.clock))
+        let whole = rate / 60.0
+        let n = (whole / 0.0056).ceil().to_u64()
+        let dt = whole / n.to_f32()
+        for _ in 0..n {
+            if f.fallen < 0.25 { f.speed *= 1.0 - dt * 4.6 }
+            f.speed -= 6.0 * dt
+            f.fallen += f.speed * dt
+            f.spun += dt
+            let turn = Turn.new(-1.22 - f.spun * 0.9, 0.04 + 0.2 * f.spun, 0.10 - f.spun * 0.5)
+            pushes.clear()
+            for i in 0..f.word.bodies.len() {
+                let b = Body { at: vec(0.0, f.fallen, -0.2) + turn.out(f.word.homes[i]), turn, ..f.word.bodies[i] }
+                pushes.push(Push { body: b, speed: vec(0.0, f.speed, 0.0), spin: vec(-0.9, 0.2, -0.5) })
+            }
+            {
+                let q = std.mem.replace(mut f.pool, Pool.none())
+                for i in 0..7u64 {
+                    let b = pushes[i].body
+                    if vy(b.at) < 0.30 && f.hits[i] < 0.0 { f.hits[i] = f.spun }
+                    let age = (f.spun - f.hits[i]) / 0.15
+                    if f.hits[i] >= 0.0 && age < 1.0 { q.throw(vx(b.at), vz(b.at), b.hx * b.size + 0.12, b.hy * b.size + 0.12, 9.6, 2.7, age, dt, i.to_i32()) }
+                }
+                q.step(dt, pushes, f.fields, 9.8)
+                f.pool = move q
+            }
+        }
+        f.clock += 1.0 / 60.0
+    }
+    for q in pushes { if vy(q.body.at) > -2.6 { s.bodies.push(q.body) } }
+    s.rings.push(Ring { x: 0.0, z: -0.2, age: (t - HIT) * 0.5, power: 0.10 })
+}
+
+/// The moving blood of this moment, for drawing. Call it once per drawn frame, after `scene`.
+pub fn Film.dress(mut f: Film, mut s: Scene) needs { std.tasks.Tasks } {
+    if f.pool.nx > 0 {
+        f.skin.build(f.pool, s, f.fields)
+        s.skin = std.mem.replace(mut f.skin, Skin {})
+    }
+}
+
+pub fn Film.undress(mut f: Film, mut s: Scene) {
+    if s.skin.on { f.skin = std.mem.replace(mut s.skin, Skin {}) }
+}
+
+/// Under the surface: the letters go down towards the light.
+fn Film.sink(mut f: Film, t: f32, p: f32) -> Scene {
+    let u = t - SINK
+    let s = Scene { cam: Cam.look(vec(0.0, -1.0, 3.0), vec(0.0, -4.0, 0.0), 0.0, 50.0), time: t, beat: p * 1.9 + 0.09, lamp: 0.10, drowned: true, deep: 11.0, bz: -3.4, bx: 0.3 }
+    for i in 0..f.word.bodies.len() {
+        let k = i.to_f32() - 3.0
+        let e = i.to_i32()
+        let own = vec((grain(e, 1, 5) - 0.5) * 0.7, (grain(e, 2, 5) - 0.5) * 1.3, (grain(e, 3, 5) - 0.5) * 0.8)
+        let spin = vec((grain(e, 4, 5) - 0.5) * 0.55, (grain(e, 5, 5) - 0.5) * 0.7, (grain(e, 6, 5) - 0.5) * 0.7)
+        let turn = Turn.new(-0.95 - 0.10 * u, 0.05, 0.10 - 0.05 * u).spun(times(spin, u * 0.62))
+        let home = f.word.homes[i]
+        s.bodies.push(Body { at: vec(vx(home) * (1.0 + 0.07 * u) + k * 0.02, -3.0 - 1.15 * u, -1.0 - 0.45 * u) + times(own, u * 0.55), turn, ..f.word.bodies[i] })
+    }
+    // Bubbles on their way up.
+    for i in 0..150i32 {
+        let a = grain(i, 1, 6)
+        let r = 0.012 + 0.035 * grain(i, 2, 6) * grain(i, 3, 6)
+        let y = -9.0 + (grain(i, 4, 6) * 9.0 + u * (1.1 + 1.6 * a)) % 9.0
+        let x = (grain(i, 5, 6) - 0.5) * 8.0 + 0.12 * (u * 3.0 + a * 20.0).sin()
+        s.skin.drops.push(Drop { x, y, z: (grain(i, 6, 6) - 0.5) * 6.0 - 1.0, r, u: 0.0, v: 0.0, w: 0.0 })
+    }
+    let a = u / 3.2
+    s.cam = Cam.look(vec(mix(-0.9, 0.7, a), mix(-0.75, -2.1, a), mix(3.4, 2.7, a)) + sway(t, 0.12), vec(0.0, mix(-3.4, -6.4, a), mix(-1.0, -2.2, a)), mix(-0.10, 0.12, a), 50.0)
+    s
+}
+
+/// Four beats, four reasons.
+fn Film.feature(mut f: Film, t: f32, p: f32) -> Scene {
+    let i = std.num.min((most(t - FEATURES + 0.03, 0.0) / 2.5).to_u64(), 3)
+    let at = feature_at(i)
+    let u = t - at
+    let on = lit(t, at, 1.0, 2.0) * (1.0 - 0.35 * step(1.6, 2.5, u))
+    let small = lit(t, at + 0.42, 0.85, 0.8) * (1.0 - 0.35 * step(1.6, 2.5, u))
+    let s = Scene { cam: Cam.look(vec(0.0, 1.0, 8.0), vec(0.0, 1.0, 0.0), 0.0, 48.0), time: t, beat: p, lamp: 0.05, bz: -0.2, deep: 1.4 }
+    f.pulse_rings(t, 0.0, 0.0, 0.055, mut s)
+    let rise = glide(-0.05, 0.45, u)
+    let hit = jolt(t, at, 0.05)
+    match i {
+        0 => {
+            // Low over the blood, the words rising out of it.
+            s.signs.push(f.stand("LESS RAM", 0.0, mix(-1.9, 0.62, rise), 0.0, 2.05, RED, on))
+            s.signs.push(f.stand("5 MB instead of 95 MB", 0.0, 0.17, 0.35, 0.42, PALE, small * 0.8))
+            s.cam = Cam.look(vec(mix(-2.6, 0.5, glide(-0.3, 3.0, u)), mix(0.50, 0.95, u / 2.5), mix(7.8, 6.6, u / 2.5)) + sway(t, 0.08) + hit, vec(0.0, 0.98, 0.0) + hit, mix(-0.05, 0.02, u / 2.5), 48.0)
+        },
+        1 => {
+            // From above: the words lie under the surface and shine through it.
+            let a = u / 2.5
+            let main = f.stand("LESS CPU", 0.0, 0.0, 0.0, 2.1, RED, on * 1.5)
+            s.sunk.push(Sign { at: vec(vx(main.at), mix(-1.6, -0.30, rise), 0.55), ay: vec(0.0, 0.0, -1.0), soft: mix(0.10, 0.006, rise), ..main })
+            let sub = f.stand("1.6 ms per search instead of 8.6 ms", 0.0, 0.0, 0.0, 0.40, PALE, small * 1.3)
+            s.sunk.push(Sign { at: vec(vx(sub.at), -0.12, 1.45), ay: vec(0.0, 0.0, -1.0), soft: 0.006, ..sub })
+            s.rough = 0.7
+            s.cam = Cam.look(vec(mix(1.4, -0.7, glide(-0.4, 3.0, u)), mix(5.6, 7.0, a), mix(4.4, 3.0, a)) + sway(t, 0.08) + hit, vec(0.0, 0.0, 0.25), mix(0.16, -0.05, glide(-0.4, 3.0, u)), 47.0)
+        },
+        2 => {
+            // A shipping container made of light falls apart and goes under.
+            s.signs.push(f.stand("NO CONTAINER", 0.0, 0.80, 0.0, 1.36, RED, on))
+            s.signs.push(f.stand("One small file. Nothing to install.", 0.0, 0.26, 0.35, 0.40, PALE, small * 0.8))
+            f.crate(u, lit(t, at, 0.55, 1.6), mut s)
+            s.cam = Cam.look(vec(mix(3.6, 1.0, glide(-0.3, 3.0, u)), mix(2.3, 1.05, glide(-0.3, 3.0, u)), mix(8.4, 7.2, u / 2.5)) + sway(t, 0.08) + hit, vec(0.0, 1.05, 0.0) + hit, mix(0.05, -0.02, u / 2.5), 48.0)
+        },
+        _ => {
+            s.signs.push(f.stand("AI AGENTS", 0.0, 0.55, 0.0, 1.85, RED, on))
+            s.signs.push(f.stand("Works out of the box with", 0.0, 2.32, 0.0, 0.46, PALE, small * 0.8))
+            f.web(u, lit(t, at, 0.5, 1.2), mut s)
+            s.cam = Cam.look(vec(mix(-1.9, 1.5, glide(-0.3, 3.0, u)), mix(0.55, 1.7, u / 2.5), mix(8.6, 7.4, u / 2.5)) + sway(t, 0.08) + hit, vec(0.0, 1.35, 0.0) + hit, mix(-0.03, 0.05, u / 2.5), 48.0)
+        },
+    }
+    s
+}
+
+/// Twelve edges and the ribs of a container. After the beat they fall into the pool.
+fn Film.crate(f: Film, u: f32, power: f32, mut s: Scene) {
+    let x: f32 = 4.95
+    let z: f32 = 1.5
+    let h: f32 = 2.65
+    let id: i32 = 0
+    let part: Vec<(simd<f32, 4>, simd<f32, 4>)> = []
+    for k in 0..4u64 {
+        let sx: f32 = if k & 1 == 0 { -1.0 } else { 1.0 }
+        let sz: f32 = if k & 2 == 0 { -1.0 } else { 1.0 }
+        part.push((vec(x * sx, 0.0, z * sz), vec(x * sx, h, z * sz)))
+    }
+    for k in 0..4u64 {
+        let sz: f32 = if k & 1 == 0 { -1.0 } else { 1.0 }
+        let y: f32 = if k & 2 == 0 { 0.03 } else { h }
+        part.push((vec(0.0 - x, y, z * sz), vec(x, y, z * sz)))
+        let sx = sz
+        part.push((vec(x * sx, y, 0.0 - z), vec(x * sx, y, z)))
+    }
+    for k in 1..12 {
+        let e = mix(0.0 - x, x, k.to_f32() / 12.0)
+        part.push((vec(e, 0.0, 0.0 - z), vec(e, h, 0.0 - z)))
+        if k % 3 == 0 { part.push((vec(e, h, 0.0 - z), vec(e, h, z))) }
+    }
+    for (a, b) in part {
+        id += 1
+        let wait = 0.28 + 0.5 * grain(id, 1, 31)
+        let w = most(u - wait, 0.0)
+        let c = times(a + b, 0.5)
+        let half = times(b - a, 0.5)
+        let turn = Turn.new((grain(id, 2, 31) - 0.5) * 2.6 * w, (grain(id, 3, 31) - 0.5) * 1.5 * w, (grain(id, 4, 31) - 0.5) * 2.6 * w)
+        let m = c + vec((grain(id, 5, 31) - 0.5) * 1.6 * w, 0.0 - 4.2 * w * w, (vz(c) * 0.5 + 0.3) * w)
+        let e = turn.out(half)
+        if vy(m) + vy(e).abs() < -0.2 { continue }
+        let pa = m - e
+        let pb = m + e
+        s.wires.push(Wire { a: pa, b: pb, r: if id > 12 { 0.010 } else { 0.020 }, color: RED, power: power * (if id > 12 { 0.8 } else { 1.7 }) })
+    }
+}
+
+/// Threads between small lights: programs asking for a search.
+fn Film.web(f: Film, u: f32, power: f32, mut s: Scene) {
+    let spots: Vec<simd<f32, 4>> = []
+    for k in 0..11i32 {
+        let a = k.to_f32() / 11.0 * 6.2831853 + u * 0.22
+        let (sn, cs) = a.sin_cos()
+        let r = 3.9 + 1.5 * grain(k, 1, 41)
+        spots.push(vec(cs * r, 0.7 + 2.5 * grain(k, 2, 41) + 0.12 * (u * 1.7 + k.to_f32()).sin(), sn * r * 0.62 - 1.6))
+    }
+    for k in 0..spots.len() {
+        let a = spots[k]
+        let on = step(0.10 + 0.045 * k.to_f32(), 0.30 + 0.045 * k.to_f32(), u)
+        s.wires.push(Wire { a, b: a + vec(0.001, 0.001, 0.0), r: 0.055, color: HOT, power: power * 3.0 * on })
+        let hub = vec(0.0, 1.25, -0.6)
+        s.wires.push(Wire { a, b: mix3(a, hub, on), r: 0.007, color: RED, power: power * 0.7 * on })
+        s.wires.push(Wire { a, b: mix3(a, spots[(k + 1) % spots.len()], on), r: 0.006, color: RED, power: power * 0.45 * on })
+        // A question on its way in, an answer on its way out.
+        let q = (u * 0.95 + grain(k.to_i32(), 3, 41)) % 1.0
+        let m = mix3(a, hub, q)
+        s.wires.push(Wire { a: m, b: mix3(a, hub, least(q + 0.05, 1.0)), r: 0.020, color: HOT, power: power * 2.4 * on })
+    }
+}
+
+/// Five comparisons along a row; the camera runs from one to the next, faster each time.
+fn Film.versus(mut f: Film, t: f32, p: f32) -> Scene {
+    let i: u64 = 0
+    while i < 4 && t >= versus_at(i + 1) - 0.03 { i += 1 }
+    let at = versus_at(i)
+    let next = versus_at(i + 1)
+    let u = t - at
+    let apart: f32 = 11.0
+    // The camera leaves a little before the next beat and arrives with it.
+    let going = if i < 4 { glide(next - 0.42, next + 0.30, t) } else { 0.0 }
+    let from = if i > 0 { 1.0 - glide(at - 0.42, at + 0.30, t) } else { 0.0 }
+    let here = i.to_f32() * apart
+    let cx = here + going * apart - from * apart
+    let s = Scene { cam: Cam.look(vec(cx, 1.4, 8.0), vec(cx, 1.4, 0.0), 0.0, 48.0), time: t, beat: p * 0.85, bx: cx, bz: -0.3, lamp: 0.05, deep: 1.4 }
+    for b in f.beats {
+        let age = t - b.at
+        if age > 0.0 && age < 2.4 && b.at >= VERSUS - 0.1 {
+            let k: u64 = 0
+            while k < 4 && b.at >= versus_at(k + 1) - 0.03 { k += 1 }
+            s.rings.push(Ring { x: k.to_f32() * apart, z: 0.0, age, power: b.power * 0.05 })
+        }
+    }
+    for k in 0..5u64 {
+        if k + 1 < i || k > i + 1 { continue }
+        let x = k.to_f32() * apart
+        let start = versus_at(k)
+        if t < start - 0.02 { continue }
+        let v = t - start
+        let on = lit(t, start, 0.95, 1.8) * (if k < i { (0.0 - (t - at) * 3.0).exp() } else { 1.0 })
+        let grow = glide(0.0, 0.62, v)
+        let slosh = 0.055 * (0.0 - v * 1.6).exp()
+        let left = x - 2.05
+        let right = x + 2.05
+        let (title, a, b) = match k {
+            0 => ("MEMORY", "95 MB", "5 MB"),
+            1 => ("CPU PER SEARCH", "8.6 ms", "1.6 ms"),
+            2 => ("START-UP", "540 ms", "5 ms"),
+            3 => ("DISK SPACE", "161 MB", "4 MB"),
+            _ => ("AI AGENTS", "add-on", "built in"),
+        }
+        let (ha, hb): (f32, f32) = match k { 0 => (1.75, 0.092), 1 => (1.75, 0.326), 2 => (1.75, 0.016), 3 => (1.75, 0.043), _ => (0.0, 0.0) }
+        let how = match k { 0 => "After the same searches", 1 => "Same computer, same searches", 2 => "From start to first page", _ => "The program and its packages" }
+        s.signs.push(f.stand(title, x, if k < 4 { 3.66 } else { 3.15 }, 0.0, 0.62, PALE, on * 0.75))
+        if k < 4 { s.signs.push(f.stand(how, x, 3.30, 0.0, 0.25, PALE, on * 0.50)) }
+        if k == 4 {
+            s.signs.push(f.stand(a, left, 0.72, 0.0, 0.95, RED, on * 0.42))
+            s.signs.push(f.stand(b, right, 0.72, 0.0, 1.05, HOT, on * 1.25))
+            s.signs.push(f.stand("SearXNG", left, 1.72, 0.0, 0.36, PALE, on * 0.40))
+            s.signs.push(f.stand("Autopsy", right, 1.80, 0.0, 0.40, PALE, on * 0.80))
+            continue
+        }
+        s.tubes.push(Tube { at: vec(left, 0.0, 0.0), w: 1.25, h: ha * grow, color: RED, power: on * 0.50, slosh })
+        s.tubes.push(Tube { at: vec(right, 0.0, 0.0), w: 1.25, h: hb * grow, color: HOT, power: on * 1.5, slosh: slosh * 0.3 })
+        s.signs.push(f.stand(a, left, ha * grow + 0.20, 0.0, 0.70, RED, on * 0.62))
+        s.signs.push(f.stand(b, right, hb * grow + 0.22, 0.0, 1.05, HOT, on * 1.3))
+        s.signs.push(f.stand("SearXNG", left, ha * grow + 0.86, 0.0, 0.34, PALE, on * 0.42))
+        s.signs.push(f.stand("Autopsy", right, hb * grow + 1.16, 0.0, 0.40, PALE, on * 0.80))
+    }
+    let speed = most(going * (1.0 - going), from * (1.0 - from)) * 4.0
+    s.cam = Cam.look(vec(cx - 0.55 + 0.45 * u, 1.25 + 0.12 * u, 7.9 - 0.30 * u + 0.8 * speed) + sway(t, 0.07) + jolt(t, at, 0.05), vec(cx + 0.7 * speed, 1.74, 0.0) + jolt(t, at, 0.04), 0.05 * speed, 48.0)
+    s
+}
+
+/// One word per beat, flying past.
+fn Film.rush(mut f: Film, t: f32, p: f32) -> Scene {
+    let words: Vec<str> = ["37 ENGINES", "NO PYTHON", "ONE FILE", "MCP", "JSON", "WINDOWS", "LINUX"]
+    let i: u64 = 0
+    while i < 6 && t >= rush_at(i + 1) - 0.02 { i += 1 }
+    let at = rush_at(i)
+    let next = rush_at(i + 1)
+    let k = (t - at) / (next - at)
+    let gap: f32 = 7.2
+    // Steady flight with a push on every beat.
+    let go = i.to_f32() + mix(k, step(-0.3, 1.25, k), 0.5)
+    let z = 7.0 - go * gap
+    let here = 0.0 - i.to_f32() * gap
+    let s = Scene { cam: Cam.look(vec(0.0, 1.2, z), vec(0.0, 1.2, z - 6.0), 0.0, 52.0), time: t, beat: p * 1.05, bx: 0.0, bz: here - 1.0, lamp: 0.05, deep: 1.3 }
+    for q in 0..7u64 {
+        let start = rush_at(q)
+        if t < start - 0.02 || q + 2 < i { continue }
+        let v = t - start
+        let size: f32 = match q { 0 => 1.2, 1 => 1.2, 2 => 1.4, 3 => 2.2, 4 => 2.1, 5 => 1.2, _ => 1.6 }
+        let on = lit(t, start, 0.9, 2.4) * (0.0 - most(v - 0.30, 0.0) * 9.0).exp()
+        s.signs.push(f.stand(words[q], 0.0, 0.55 + 0.25 * (q % 2).to_f32(), 0.0 - q.to_f32() * gap, size, if q % 2 == 0 { RED } else { HOT }, on))
+        s.rings.push(Ring { x: 0.0, z: 0.0 - q.to_f32() * gap, age: v, power: 0.07 })
+    }
+    let roll: f32 = if i % 2 == 0 { 0.045 } else { -0.045 }
+    s.cam = Cam.look(vec(0.35 * (go * 2.1).sin(), 1.15, z) + jolt(t, at, 0.07), vec(0.0, 1.30, z - 7.0) + jolt(t, at, 0.09), roll * (1.0 - k) + 0.02 * (go * 3.0).sin(), 52.0 + 5.0 * k)
+    s
+}
+
+/// Silence, then the hardest of the beats that carry words.
+fn Film.made(mut f: Film, t: f32, p: f32) -> Scene {
+    let u = t - MADE
+    let s = Scene { cam: Cam.look(vec(0.0, 0.8, 9.0), vec(0.0, 1.0, 0.0), 0.0, 48.0), time: t, beat: p * 1.15, lamp: 0.05 + 0.03 * p, bz: -0.6, deep: 1.3, rough: 1.0 }
+    f.pulse_rings(t, 0.0, -0.2, 0.085, mut s)
+    let on = lit(t, MADE, 1.30, 2.6) * (1.0 - step(2.3, 3.3, u))
+    s.signs.push(f.stand("MADE IN BLOOD", 0.0, mix(-1.6, 0.05, glide(-0.06, 0.40, u)), 0.0, 1.56, RED, on))
+    // Drops that rise instead of falling, as if the pool held its breath.
+    for i in 0..110i32 {
+        let wait = grain(i, 1, 51) * 0.7
+        let v = most(u - wait, 0.0)
+        if v <= 0.0 { continue }
+        let y = 0.05 + (0.5 + 1.3 * grain(i, 2, 51)) * v * (0.0 - v * 0.16).exp()
+        s.skin.drops.push(Drop { x: (grain(i, 3, 51) - 0.5) * 11.0, y, z: (grain(i, 4, 51) - 0.5) * 6.0 + 1.0, r: (0.012 + 0.038 * grain(i, 5, 51) * grain(i, 6, 51)) * step(0.0, 0.3, v), u: 0.0, v: 0.0, w: 0.0 })
+    }
+    s.cam = Cam.look(vec(mix(-1.5, 1.1, u / 3.4), mix(0.42, 0.85, u / 3.4), mix(9.6, 8.6, u / 3.4)) + sway(t, 0.08) + jolt(t, MADE, 0.11), vec(0.0, 0.95, 0.0) + jolt(t, MADE, 0.10), mix(-0.03, 0.02, u / 3.4), 48.0)
+    s
+}
+
+/// The mark comes up out of the pool. The last beat. The line goes flat.
+fn Film.rise(mut f: Film, t: f32, p: f32) -> Scene needs { std.tasks.Tasks } {
+    let u = t - RISE
+    let after = t - LAST
+    let s = Scene { cam: Cam.look(vec(0.0, 1.0, 8.0), vec(0.0, 1.0, 0.0), 0.0, 48.0), time: t, beat: p * 1.05 + 0.34 * step(0.4, 2.2, u) * (1.0 - step(FLAT - RISE, BLACK - RISE - 0.25, u)), lamp: 0.10 + 0.72 * step(0.8, 2.6, u) * (1.0 - step(FLAT - RISE - 0.2, BLACK - RISE - 0.2, u)), bz: -0.2, deep: 1.2, rough: 0.8 }
+    if after > 0.0 { s.rings.push(Ring { x: 0.0, z: 0.0, age: after, power: 0.10 }) }
+    let size: f32 = 1.5
+    // Its path: up fast at first, then coming to rest.
+    if f.pool.nx == 0 {
+        let pool = Pool.fill(6.6, 4.4, -1.0, 4.4, f.cell * 0.94)
+        f.skin = Skin.for_pool(pool)
+        f.pool = move pool
+        f.clock = RISE
+    }
+    while f.clock < t - 0.0001 {
+        let rate = mix(0.60, 0.46, step(RISE + 1.0, RISE + 1.8, f.clock))
+        let n: u64 = 2
+        let dt = rate / 60.0 / n.to_f32()
+        for q in 0..n {
+            let c = f.clock + q.to_f32() / 60.0 / n.to_f32()
+            let b = f.logo_at(c)
+            let e: f32 = 0.004
+            let b2 = f.logo_at(c + e)
+            // Speeds in the slowed-down time of the blood.
+            let speed = times(b2.at - b.at, 1.0 / e / rate)
+            let push = Push { body: b, speed, spin: vec(0.0, 0.0, 0.0) }
+            {
+                let g = std.mem.replace(mut f.pool, Pool.none())
+                let flow = 0.55 * step(RISE + 1.2, RISE + 1.6, c) * (0.0 - most(c - RISE - 1.9, 0.0) * 1.7).exp() + 0.035 * step(RISE + 1.2, RISE + 1.7, c)
+                if flow > 0.01 { g.drip(b, f.fields[f.logo], speed, flow) }
+                g.step(dt, [push], f.fields, 9.8)
+                f.pool = move g
+            }
+        }
+        f.clock += 1.0 / 60.0
+    }
+    let b = f.logo_at(t)
+    if vy(b.at) > -2.0 {
+        s.bodies.push(b)
+        let wet = step(RISE + 1.5, RISE + 3.0, t)
+        s.lenses.push(Lens { at: b.at, turn: b.turn, r: 0.53 * size, level: mix(0.45, -0.02, wet) * size * 0.5, slosh: 0.045 * (0.0 - most(t - RISE - 2.4, 0.0) * 0.9).exp() + 0.006, power: 0.55 + 1.9 * p + 0.35 * wet })
+    }
+    let k = glide(0.2, LAST - RISE + 1.6, u)
+    s.cam = Cam.look(vec(mix(-3.0, 0.75, k), mix(0.55, 1.45, k), mix(6.2, 6.5, k)) + sway(t, 0.08) + jolt(t, LAST, 0.12), vec(0.0, mix(0.55, 1.72, glide(0.6, 3.2, u)), 0.0) + jolt(t, LAST, 0.10), mix(-0.07, 0.0, k), mix(44.0, 46.0, k))
+    s
+}
+
+fn Film.logo_at(f: Film, t: f32) -> Body {
+    let u = t - RISE
+    let v = sat((u - 0.75) / 3.1)
+    let ease = 1.0 - (1.0 - v) * (1.0 - v) * (1.0 - v)
+    let y = mix(-2.75, 2.36, ease) + 0.035 * (u * 1.3).sin() * step(3.2, 4.2, u)
+    let turn = Turn.new(mix(-0.35, 0.0, ease), mix(1.15, -0.10, glide(0.7, 4.4, u)) + 0.03 * (u * 0.9).sin(), mix(0.5, 0.0, ease))
+    // The middle of the ring sits a little left, so the whole mark is centred.
+    let middle = turn.out(vec(-0.5437, 0.0, 0.0))
+    Body { field: f.logo, at: vec(vx(middle), y, vz(middle)), turn, size: 1.5, thick: 0.095, cx: 0.3625, cy: -0.3625, hx: 1.055, hy: 1.055, steel: 0.42, bevel: 0.05, taper: true }
+}
+
+/// Black. A flat line, and the name typed over it.
+fn Film.ending(mut f: Film, t: f32) -> Scene {
+    let s = Scene { cam: Cam.look(vec(0.0, 0.0, 10.0), vec(0.0, 0.0, 0.0), 0.0, 40.0), time: t, empty: true, mist: 0.0 }
+    let u = t - BLACK
+    // The trace: one last spike, then nothing.
+    let points: Vec<(f32, f32)> = [(-7.0, 0.0), (-5.35, 0.0), (-5.2, 0.16), (-5.05, 0.0), (-4.9, -0.12), (-4.72, 0.95), (-4.55, -0.42), (-4.42, 0.0), (-4.1, 0.20), (-3.85, 0.0), (7.0, 0.0)]
+    let head = -7.0 + 14.6 * sat(u / 1.05)
+    let gone = 1.0 - step(END - 1.0, END - 0.35, t)
+    let y: f32 = -2.5
+    for i in 1..points.len() {
+        let (ax, ay) = points[i - 1]
+        let (bx, by) = points[i]
+        if head <= ax { break }
+        let k = sat((head - ax) / (bx - ax))
+        s.wires.push(Wire { a: vec(ax, y + ay, 0.0), b: vec(mix(ax, bx, k), y + mix(ay, by, k), 0.0), r: 0.013, color: RED, power: 1.25 * gone * (0.55 + 0.45 * (0.0 - u * 0.5).exp()) })
+        if k < 1.0 { let h = vec(head, y + mix(ay, by, k), 0.0); s.wires.push(Wire { a: h, b: h + vec(0.001, 0.0, 0.0), r: 0.05, color: HOT, power: 2.4 * gone }) }
+    }
+    let size: f32 = 2.35
+    let (a, n, wide) = (f.title.first, f.title.count, f.title.wide)
+    let x = wide * size * -0.5
+    let cursor: f32 = x
+    let cy: f32 = 0.22
+    let ch: f32 = 1.5
+    for i in 0..n {
+        let at = title_key(i)
+        if t < at { break }
+        let g: view Field = f.fields[a + i]
+        s.signs.push(Sign { field: a + i, at: vec(x, 0.35, 0.0), ax: vec(1.0, 0.0, 0.0), ay: vec(0.0, 1.0, 0.0), size, color: RED, power: gone * (1.15 + 1.9 * (0.0 - (t - at) * 6.0).exp()), halo: 0.8 })
+        cursor = x + (g.x0 + g.w.to_f32() / g.per - REACH + 0.06) * size
+    }
+    let small: f32 = 0.415
+    let (b, m, wide2) = (f.line.first, f.line.count, f.line.wide)
+    let x2 = wide2 * small * -0.5
+    if t >= LINE - 0.15 { cursor = x2; cy = -0.93; ch = 0.38 }
+    for i in 0..m {
+        let at = line_key(i)
+        if t < at { break }
+        let g: view Field = f.fields[b + i]
+        s.signs.push(Sign { field: b + i, at: vec(x2, -0.87, 0.0), ax: vec(1.0, 0.0, 0.0), ay: vec(0.0, 1.0, 0.0), size: small, color: PALE, power: gone * (0.85 + 0.9 * (0.0 - (t - at) * 9.0).exp()), halo: 0.45 })
+        cursor = x2 + (g.x0 + g.w.to_f32() / g.per - REACH + 0.06) * small
+    }
+    if t > NAME - 0.45 && (((t - NAME) * 1.9 + 10.0) % 1.0 < 0.55 || (t > NAME && t < title_key(6) + 0.1) || (t > LINE && t < line_key(41) + 0.1)) {
+        s.tubes.push(Tube { at: vec(cursor + 0.05, cy, 0.0), w: if ch > 1.0 { 0.055 } else { 0.028 }, h: ch, low: 0.0, color: HOT, power: 1.1 * gone })
+    }
+    s
+}
+
+/// When each key is struck. People do not type evenly.
+pub fn title_key(i: u64) -> f32 { NAME + i.to_f32() * 0.145 + (grain(i.to_i32(), 1, 61) - 0.5) * 0.05 }
+pub fn line_key(i: u64) -> f32 { LINE + i.to_f32() * 0.050 + (grain(i.to_i32(), 1, 62) - 0.5) * 0.022 }
+
+/// 0 is black: the fade in, and the dark before the great beat.
+pub fn fade(t: f32) -> f32 {
+    if t < 1.4 { return step(0.0, 1.4, t) }
+    if t > HUSH - 0.22 && t < MADE { return 1.0 - step(HUSH - 0.22, HUSH, t) * (1.0 - step(MADE - 0.05, MADE, t)) }
+    if t > RISE - 0.35 && t < RISE + 0.6 { return if t < RISE { 1.0 - 0.75 * step(RISE - 0.35, RISE, t) } else { 0.25 + 0.75 * step(RISE, RISE + 0.6, t) } }
+    if t > SINK - 0.18 && t < SINK + 0.35 { return if t < SINK { 1.0 - step(SINK - 0.18, SINK, t) } else { step(SINK, SINK + 0.35, t) } }
+    if t > FEATURES - 0.45 && t < FEATURES { return 1.0 - step(FEATURES - 0.45, FEATURES - 0.08, t) * (1.0 - step(FEATURES - 0.04, FEATURES, t)) }
+    if t > BLACK - 0.35 && t < BLACK { return 1.0 - step(BLACK - 0.35, BLACK - 0.02, t) }
+    1.0
+}

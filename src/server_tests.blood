@@ -1,0 +1,81 @@
+namespace autopsy.server
+
+test "searches are read the way SearXNG clients write them" {
+    let p = autopsy.web.Prefs { safe: 2, off: ["bing"] }
+    let a = read_ask("q=blood+type&categories=images,general&pageno=3&time_range=week&language=pt_br&format=json", p)
+    assert a.q == "blood type"
+    assert a.category == .Images
+    assert a.page == 3
+    assert a.since == .Week
+    assert a.lang == "pt-BR"
+    assert a.safe == 2
+    assert a.skip == ["bing"]
+    let b = read_ask("q=%21gh+%3Ade+json%20parser&safesearch=0", p)
+    assert b.q == "json parser"
+    assert b.only == ["github"] && b.category == .It && b.lang == "de" && b.safe == 0
+    let c = read_ask("q=x&engines=google,bing,nonsense&pageno=99999999999999999999999", p)
+    assert c.only == ["google", "bing"] && c.page == 1
+    assert read_ask("q=wow+%21%21+%21nope", p).q == "wow !! !nope"
+    assert read_ask("&&==&q", p).q == ""
+}
+
+test "strangers' web pages may not use the server" {
+    let host = "192.168.1.5:8866"
+    for ok in ["", "http://localhost:8080", "http://127.0.0.1:9931", "http://192.168.1.9", "http://100.65.237.40:8000", "http://nas", "http://pc.tail1234.ts.net", "http://[::1]:80", "chrome-extension://abc", "http://192.168.1.5:8866"] {
+        assert may_call(ok, host, [])
+    }
+    for no in ["https://evil.example", "null", "http://127.0.0.1.evil.example", "http://localhost.evil.example", "https://8.8.8.8", "http://evil.example:8866"] {
+        assert !may_call(no, host, [])
+    }
+    assert may_call("https://chat.example.com", host, ["https://chat.example.com"])
+}
+
+test "listening addresses" {
+    assert listen_addr("127.0.0.1") == .Some(0x7f00_0001)
+    assert listen_addr("0.0.0.0") == .Some(0)
+    assert listen_addr("localhost") == .Some(0x7f00_0001)
+    assert listen_addr("example.com") is .None
+}
+
+test "choices survive their cookie" {
+    let p = autopsy.web.Prefs { theme: "dark", safe: 0, lang: "ar", new_tab: true, pictures: false, off: ["bing", "yahoo"] }
+    assert autopsy.web.Prefs.parse(p.cookie()) == p
+    assert autopsy.web.Prefs.parse("t=<script>&s=9&l=zzzz&o=x.y.&&=") == autopsy.web.Prefs { safe: 2 }
+}
+
+test "the settings file" {
+    let t = autopsy.config.parse(autopsy.config.template())
+    assert t.problems.is_empty()
+    assert t.settings.port == 8866 && t.settings.listen == "127.0.0.1" && t.settings.direct
+    let c = autopsy.config.parse("listen=0.0.0.0\r\nport = 99\nproxies = socks5://127.0.0.1:9050, http://u:p@10.0.0.2:8080\nbrave_key = \"ab c\"\nengines_off = Yahoo, nope\nwhat = 1\nport = x\nuse_own_connection = no\njunk")
+    assert c.settings.listen == "0.0.0.0" && c.settings.port == 99
+    assert c.settings.proxies.len() == 2
+    assert c.settings.proxies[1].name == "http 10.0.0.2:8080"
+    assert c.settings.keys[0].1 == "abc"
+    assert c.settings.off == ["yahoo"]
+    assert !c.settings.direct
+    assert c.problems.len() == 4
+}
+
+test "nothing a visitor types can break out of the page" {
+    let evil = "\"><script>alert(1)</script>'&"
+    let ask = autopsy.Ask { q: evil.clone() }
+    let f = autopsy.Found {
+        results: [autopsy.Ranked { hit: autopsy.Hit { url: "https://a.example/?a=1&b='x'", title: evil.clone(), text: evil.clone(), note: evil.clone(), date: evil.clone(), thumb: "https://a.example/\u{27}t" }, engines: ["yep"], positions: [1], score: 1.0 }],
+        suggestions: [evil.clone()], card: .Some(autopsy.Card { title: evil.clone(), text: evil.clone(), url: "https://w.example/" }),
+        samples: [autopsy.Sample { engine: "yep", label: "Yep", route: "direct", clot: .Some(.Denied), detail: evil }],
+    }
+    for c in [autopsy.Category.General, autopsy.Category.Images] {
+        let page = autopsy.web.results(autopsy.Ask { category: c, ..ask.clone() }, f, autopsy.web.Prefs {})
+        assert !page.contains("<script>alert")
+        // The one script on the page is ours.
+        assert page.split("<script").len() == 2
+        assert !page.contains("href=\"\">")
+    }
+}
+
+test "the settings folder is found on every system" {
+    assert autopsy.config.folder_of("C:\\Users\\Vlad\\AppData\\Roaming\\Autopsy\\autopsy.conf") == "C:\\Users\\Vlad\\AppData\\Roaming\\Autopsy"
+    assert autopsy.config.folder_of("/home/mina/.config/autopsy/autopsy.conf") == "/home/mina/.config/autopsy"
+    assert autopsy.config.folder_of("my.conf") == "" && autopsy.config.folder_of("/my.conf") == ""
+}

@@ -1,0 +1,232 @@
+/// The picture: light values per pixel, then glow, film curve and grain, then bytes.
+namespace film
+
+pub struct Picture {
+    pub w: u64
+    pub h: u64
+    /// Red, green and blue light, one after another.
+    pub light: Vec<f32>
+    /// The same with the distance of each point as a fourth number.
+    raw: Vec<f32>
+    small: Vec<Vec<f32>> = []
+}
+
+pub fn Picture.new(w: u64, h: u64) -> Picture {
+    Picture { w, h, light: [0.0 for _ in 0..w * h * 3], raw: [0.0 for _ in 0..w * h * 4] }
+}
+
+@inline(always)
+fn bright(r: f32, g: f32, b: f32) -> f32 { let m = most(r, most(g, b)); m / (1.0 + m) }
+
+/// Draws a scene. Edges get four more rays.
+pub fn Picture.draw(mut p: Picture, s: Scene, fields: [Field]) needs { std.tasks.Tasks } {
+    let w = p.w
+    let h = p.h
+    let fw = w.to_f32()
+    let fh = h.to_f32()
+    let wide = 2.0 / (fh * s.cam.zoom)
+    std.tasks.par_for_chunks_mut<f32>(mut p.raw.items.view_of_mut(), w * 4 * 6, { c: u64, mut rows: [f32] =>
+        for i in 0..rows.len() / 4 {
+            let x = ((i % w).to_f32() + 0.5 - fw * 0.5) * wide * 1.0
+            let y = (fh * 0.5 - (c * 6 + i / w).to_f32() - 0.5) * wide * 1.0
+            let d = unit(s.cam.ahead + times(s.cam.right, x) + times(s.cam.up, y))
+            let q = s.see(fields, d, wide)
+            rows[i * 4] = vx(q)
+            rows[i * 4 + 1] = vy(q)
+            rows[i * 4 + 2] = vz(q)
+            rows[i * 4 + 3] = std.simd.f32x4.lane(q, 3)
+        }
+    })
+    // Moving blood is busy everywhere; only its hard edges need more rays.
+    let edge: f32 = if s.skin.on { 0.085 } else { 0.05 }
+    // Which pixels stand out from their neighbours.
+    let first = p.raw.clone()
+    std.tasks.par_for_chunks_mut<f32>(mut p.raw.items.view_of_mut(), w * 4 * 6, { c: u64, mut rows: [f32] =>
+        let base = c * 6
+        for i in 0..rows.len() / 4 {
+            let col = i % w
+            let row = base + i / w
+            if col == 0 || row == 0 || col + 1 == w || row + 1 == h { continue }
+            let at = (row * w + col) * 4
+            let m = bright(first[at], first[at + 1], first[at + 2])
+            let e = most(most((bright(first[at - 4], first[at - 3], first[at - 2]) - m).abs(), (bright(first[at + 4], first[at + 5], first[at + 6]) - m).abs()),
+                most((bright(first[at - w * 4], first[at - w * 4 + 1], first[at - w * 4 + 2]) - m).abs(), (bright(first[at + w * 4], first[at + w * 4 + 1], first[at + w * 4 + 2]) - m).abs()))
+            if e < edge { continue }
+            let sum = vec(rows[i * 4], rows[i * 4 + 1], rows[i * 4 + 2])
+            for k in 0..4u64 {
+                let ox: f32 = if k == 0 { -0.12 } else if k == 1 { 0.38 } else if k == 2 { 0.12 } else { -0.38 }
+                let oy: f32 = if k == 0 { -0.38 } else if k == 1 { -0.12 } else if k == 2 { 0.38 } else { 0.12 }
+                let x = (col.to_f32() + 0.5 + ox - fw * 0.5) * wide
+                let y = (fh * 0.5 - row.to_f32() - 0.5 - oy) * wide
+                sum += s.see(fields, unit(s.cam.ahead + times(s.cam.right, x) + times(s.cam.up, y)), wide)
+            }
+            rows[i * 4] = vx(sum) * 0.2
+            rows[i * 4 + 1] = vy(sum) * 0.2
+            rows[i * 4 + 2] = vz(sum) * 0.2
+        }
+    })
+    p.drops(s)
+    let raw: [f32] = p.raw
+    std.tasks.par_for_chunks_mut<f32>(mut p.light.items.view_of_mut(), w * 3 * 16, { c: u64, mut rows: [f32] =>
+        let from = c * w * 16
+        for i in 0..rows.len() / 3 {
+            rows[i * 3] = raw[(from + i) * 4]
+            rows[i * 3 + 1] = raw[(from + i) * 4 + 1]
+            rows[i * 3 + 2] = raw[(from + i) * 4 + 2]
+        }
+    })
+}
+
+/// Single drops of blood in the air, as little balls stretched along their way.
+fn Picture.drops(mut p: Picture, s: Scene) {
+    let fw = p.w.to_f32()
+    let fh = p.h.to_f32()
+    let wide = 2.0 / (fh * s.cam.zoom)
+    for g in s.skin.drops {
+        let e = vec(g.x, g.y, g.z) - s.cam.pos
+        let t = dot(e, s.cam.ahead)
+        if t < 0.15 { continue }
+        let x = dot(e, s.cam.right) / t / wide + fw * 0.5
+        let y = fh * 0.5 - dot(e, s.cam.up) / t / wide
+        let r = g.r / t / wide
+        let far = length(e)
+        if x < 0.0 - r || y < 0.0 - r || x > fw + r || y > fh + r || r > 400.0 { continue }
+        let rr = most(r, 0.75)
+        let fade = least(r * r / (rr * rr) * 1.3, 1.0)
+        let x0 = most(x - rr - 1.0, 0.0).to_u64()
+        let y0 = most(y - rr - 1.0, 0.0).to_u64()
+        let x1 = least(x + rr + 1.0, fw - 1.0).to_u64()
+        let y1 = least(y + rr + 1.0, fh - 1.0).to_u64()
+        for j in y0..=y1 { for i in x0..=x1 {
+            let u = (i.to_f32() + 0.5 - x) / rr
+            let v = (y - j.to_f32() - 0.5) / rr
+            let m = (u * u + v * v).sqrt()
+            let cover = sat((1.0 - m) * rr + 0.5) * fade
+            if cover <= 0.0 { continue }
+            let at = (j * p.w + i) * 4
+            if p.raw[at + 3] < far - g.r { continue }
+            let k = (1.0 - least(m * m, 1.0)).sqrt()
+            let n = unit(times(s.cam.right, u) + times(s.cam.up, v) - times(s.cam.ahead, k))
+            let c = s.drop_color(vec(g.x, g.y, g.z), unit(e), n)
+            p.raw[at] = mix(p.raw[at], vx(c), cover)
+            p.raw[at + 1] = mix(p.raw[at + 1], vy(c), cover)
+            p.raw[at + 2] = mix(p.raw[at + 2], vz(c), cover)
+        } }
+    }
+}
+
+/// Spreads bright light over its surroundings, as a lens does.
+pub fn Picture.bloom(mut p: Picture, amount: f32) needs { std.tasks.Tasks } {
+    let levels: u64 = 6
+    let ws: Vec<u64> = [p.w]
+    let hs: Vec<u64> = [p.h]
+    if p.small.len() == 0 {
+        let w = p.w
+        let h = p.h
+        for _ in 0..levels { w = w / 2; h = h / 2; p.small.push([0.0 for _ in 0..w * h * 3]) }
+    }
+    for l in 0..levels { ws.push(ws[l] / 2); hs.push(hs[l] / 2) }
+    for l in 0..levels {
+        let target = std.mem.take(mut p.small[l])
+        if l == 0 { halve(p.light, ws[0], mut target, ws[1], 6.0) } else { halve(p.small[l - 1], ws[l], mut target, ws[l + 1], 1000.0) }
+        p.small[l] = move target
+    }
+    // Back up, each level adding to the next larger one.
+    for k in 1..levels {
+        let l = levels - 1 - k
+        let target = std.mem.take(mut p.small[l])
+        widen(p.small[l + 1], ws[l + 2], hs[l + 2], mut target, ws[l + 1], 1.0, 0.72)
+        p.small[l] = move target
+    }
+    let full = std.mem.take(mut p.light)
+    widen(p.small[0], ws[1], hs[1], mut full, p.w, 1.0, amount / levels.to_f32())
+    p.light = move full
+}
+
+/// Half the size, with a soft 4x4 kernel. Very bright spots are held back so they do not flicker.
+fn halve(from: Vec<f32>, fw: u64, mut to: Vec<f32>, w: u64, cap: f32) needs { std.tasks.Tasks } {
+    let fh = from.len() / 3 / fw
+    std.tasks.par_for_chunks_mut<f32>(mut to.items.view_of_mut(), w * 3 * 8, { c: u64, mut rows: [f32] =>
+        let src: [f32] = from
+        for i in 0..rows.len() / 3 {
+            let x = (i % w) * 2
+            let y = (c * 8 + i / w) * 2
+            let x0 = if x > 0 { x - 1 } else { 0 }
+            let x3 = std.num.min(x + 2, fw - 1)
+            let y0 = if y > 0 { y - 1 } else { 0 }
+            let y3 = std.num.min(y + 2, fh - 1)
+            for ch in 0..3u64 {
+                let a = src[(y0 * fw + x0) * 3 + ch] + src[(y0 * fw + x3) * 3 + ch] + src[(y3 * fw + x0) * 3 + ch] + src[(y3 * fw + x3) * 3 + ch]
+                let b = src[(y0 * fw + x) * 3 + ch] + src[(y0 * fw + x + 1) * 3 + ch] + src[(y3 * fw + x) * 3 + ch] + src[(y3 * fw + x + 1) * 3 + ch] + src[(y * fw + x0) * 3 + ch] + src[((y + 1) * fw + x0) * 3 + ch] + src[(y * fw + x3) * 3 + ch] + src[((y + 1) * fw + x3) * 3 + ch]
+                let m = src[(y * fw + x) * 3 + ch] + src[(y * fw + x + 1) * 3 + ch] + src[((y + 1) * fw + x) * 3 + ch] + src[((y + 1) * fw + x + 1) * 3 + ch]
+                rows[i * 3 + ch] = least((a + b * 3.0 + m * 9.0) / 64.0, cap)
+            }
+        }
+    })
+}
+
+/// Adds a small picture, stretched, to a larger one.
+fn widen(from: Vec<f32>, fw: u64, fh: u64, mut to: Vec<f32>, w: u64, own: f32, add: f32) needs { std.tasks.Tasks } {
+    let sx = fw.to_f32() / w.to_f32()
+    let sy = sx
+    std.tasks.par_for_chunks_mut<f32>(mut to.items.view_of_mut(), w * 3 * 8, { c: u64, mut rows: [f32] =>
+        let src: [f32] = from
+        for r in 0..rows.len() / 3 / w {
+            let fy = keep(((c * 8 + r).to_f32() + 0.5) * sy - 0.5, 0.0, (fh - 1).to_f32() - 0.001)
+            let j = fy.to_u64()
+            let v = fy - j.to_f32()
+            for i in 0..w {
+                let fx = keep((i.to_f32() + 0.5) * sx - 0.5, 0.0, (fw - 1).to_f32() - 0.001)
+                let k = fx.to_u64()
+                let u = fx - k.to_f32()
+                let a = (j * fw + k) * 3
+                let b = a + fw * 3
+                let at = (r * w + i) * 3
+                for ch in 0..3u64 {
+                    let e = mix(mix(src[a + ch], src[a + ch + 3], u), mix(src[b + ch], src[b + ch + 3], u), v)
+                    rows[at + ch] = rows[at + ch] * own + e * add
+                }
+            }
+        }
+    })
+}
+
+/// How light becomes what a screen can show.
+@inline
+fn shown(x: f32) -> f32 {
+    let c = most(x, 0.0) * 1.22
+    // A toe keeps the dark parts dark.
+    let e = c * c / (c + 0.012)
+    let y = e * (1.0 + e * 0.13) / (1.0 + e * 0.80)
+    if y <= 0.0031308 { y * 12.92 } else { 1.055 * least(y, 1.0).pow(0.4166667) - 0.055 }
+}
+
+/// 8-bit red, green, blue. `fade` 0 is black.
+pub fn Picture.develop(p: Picture, frame: u64, fade: f32, mut out: Vec<u8>) needs { std.tasks.Tasks } {
+    let w = p.w
+    let h = p.h
+    if out.len() != w * h * 3 { out = [0 for _ in 0..w * h * 3] }
+    let seed = frame.to_i32()
+    std.tasks.par_for_chunks_mut<u8>(mut out.items.view_of_mut(), w * 3 * 8, { c: u64, mut rows: [u8] =>
+        let src: [f32] = p.light
+        for i in 0..rows.len() / 3 {
+            let x = i % w
+            let y = c * 8 + i / w
+            let at = (y * w + x) * 3
+            // Corners a little darker.
+            let u = (x.to_f32() - w.to_f32() * 0.5) / h.to_f32()
+            let v = (y.to_f32() - h.to_f32() * 0.5) / h.to_f32()
+            let corner = fade * (1.0 - 0.34 * step(0.35, 1.15, (u * u + v * v).sqrt()))
+            let r = src[at] * corner
+            let g = src[at + 1] * corner
+            let b = src[at + 2] * corner
+            // Light too strong for red spills into the other colours.
+            let spill = most(r - 0.9, 0.0)
+            let n = (grain(x.to_i32(), y.to_i32(), seed) + grain(x.to_i32(), y.to_i32(), seed + 7919) - 1.0) * fade
+            let k = 0.010 + 0.012 * least(r, 0.6)
+            rows[i * 3] = keep((shown(r) + n * k) * 255.0 + 0.5, 0.0, 255.0).to_u8()
+            rows[i * 3 + 1] = keep((shown(g + spill * 0.085) + n * k * 0.35) * 255.0 + 0.5, 0.0, 255.0).to_u8()
+            rows[i * 3 + 2] = keep((shown(b + spill * 0.060) + n * k * 0.4) * 255.0 + 0.5, 0.0, 255.0).to_u8()
+        }
+    })
+}

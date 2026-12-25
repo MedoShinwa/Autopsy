@@ -1,0 +1,172 @@
+/// The JSON other programs read. The shape is SearXNG's, so tools made for it work unchanged.
+namespace autopsy
+
+pub fn js(mut out: std.bytes.Bytes, s: str) { std.json.push_str(mut out, s) }
+
+priv fn field(mut out: std.bytes.Bytes, name: str, value: str) {
+    js(mut out, name)
+    out.push_byte(':')
+    js(mut out, value)
+}
+
+priv fn list(mut out: std.bytes.Bytes, items: Vec<str>) {
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        js(mut out, items[i])
+    }
+    out.push_byte(']')
+}
+
+/// The answer to `/search?format=json`.
+pub fn found_json(ask: Ask, f: Found) -> str {
+    let out = std.bytes.Bytes.with_capacity(2000 + f.results.len() * 700)
+    out.push_byte('{')
+    field(mut out, "query", ask.q)
+    out.push_str(",\"number_of_results\":${f.results.len()},\"results\":[")
+    for i in 0..f.results.len() {
+        if i > 0 { out.push_byte(',') }
+        let r: view Ranked = f.results[i]
+        out.push_byte('{')
+        field(mut out, "url", r.hit.url)
+        out.push_byte(',')
+        field(mut out, "title", r.hit.title)
+        out.push_byte(',')
+        field(mut out, "content", r.hit.text)
+        if !r.hit.image.is_empty() {
+            out.push_byte(',')
+            field(mut out, "img_src", r.hit.image)
+            out.push_byte(',')
+            field(mut out, "thumbnail_src", if r.hit.thumb.is_empty() { r.hit.image } else { r.hit.thumb })
+        }
+        out.push_byte(',')
+        field(mut out, "thumbnail", r.hit.thumb)
+        if !r.hit.note.is_empty() {
+            out.push_byte(',')
+            field(mut out, "metadata", r.hit.note)
+        }
+        if r.hit.date.is_empty() {
+            out.push_str(",\"publishedDate\":null")
+        } else {
+            out.push_byte(',')
+            field(mut out, "publishedDate", r.hit.date)
+        }
+        out.push_byte(',')
+        field(mut out, "engine", r.engines[0])
+        out.push_str(",\"template\":\"${if r.hit.image.is_empty() { "default.html" } else { "images.html" }}\",\"engines\":")
+        list(mut out, r.engines)
+        out.push_str(",\"positions\":[")
+        for k in 0..r.positions.len() {
+            if k > 0 { out.push_byte(',') }
+            out.push_u64(r.positions[k])
+        }
+        out.push_str("],\"score\":${std.text.fmt_f64_fixed(r.score, 4)},")
+        field(mut out, "category", ask.category.slug())
+        out.push_byte('}')
+    }
+    out.push_str("],\"answers\":[")
+    let sum = sum_text(ask.q)
+    if !sum.is_empty() {
+        out.push_str("{\"answer\":")
+        js(mut out, sum)
+        out.push_str(",\"url\":null,\"engine\":\"calculator\",\"template\":\"answer/legacy.html\"}")
+    }
+    out.push_str("],\"corrections\":[],\"infoboxes\":[")
+    if f.card is .Some(c) {
+        out.push_byte('{')
+        field(mut out, "infobox", c.title)
+        out.push_byte(',')
+        field(mut out, "id", c.url)
+        out.push_byte(',')
+        field(mut out, "content", c.text)
+        out.push_byte(',')
+        field(mut out, "img_src", c.image)
+        out.push_str(",\"urls\":[{\"title\":\"Wikipedia\",\"url\":")
+        js(mut out, c.url)
+        out.push_str("}],\"engine\":\"wikipedia\",\"engines\":[\"wikipedia\"]}")
+    }
+    out.push_str("],\"suggestions\":")
+    list(mut out, f.suggestions)
+    out.push_str(",\"unresponsive_engines\":[")
+    let first = true
+    for s in f.samples {
+        if s.clot is .Some(why) {
+            if !first { out.push_byte(',') }
+            first = false
+            out.push_byte('[')
+            js(mut out, s.engine)
+            out.push_byte(',')
+            js(mut out, why.words())
+            out.push_byte(']')
+        }
+    }
+    // Someone asked for these engines by name, and they rest: say so instead of an empty answer.
+    if f.wait > 0 && f.samples.is_empty() {
+        for name in ask.only {
+            if !first { out.push_byte(',') }
+            first = false
+            out.push_byte('[')
+            js(mut out, name)
+            out.push_byte(',')
+            js(mut out, "resting for ${f.wait} more seconds")
+            out.push_byte(']')
+        }
+    }
+    out.push_str("]}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// `["query",["suggestion", ...]]`, which browsers expect from a search box.
+pub fn suggest_json(q: str, items: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    js(mut out, q)
+    out.push_byte(',')
+    list(mut out, items)
+    out.push_byte(']')
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Search terms that start like `q`. Quick, and silent when nobody answers.
+pub fn suggest(q: str, cfg: Settings) -> Vec<str> needs { autopsy.net.Wire, Jar, std.sys.Clock } {
+    let want = q.trim()
+    if !cfg.suggestions || want.is_empty() || want.len() > 120 { return [] }
+    let slot = "suggest|${std.text.lower(want)}"
+    if Jar.take(slot) is .Some(old) { return split_lines(old) }
+    let route = cfg.routes()[0].clone()
+    let places: [(str, str); 2] = [
+        ("duckduckgo", "https://duckduckgo.com/ac/?type=list&q=${form(want)}"),
+        ("wikipedia", "https://en.wikipedia.org/w/api.php?action=opensearch&format=json&formatversion=2&limit=8&search=${form(want)}"),
+    ]
+    for (name, url) in places {
+        if Jar.take("rest|$name") is .Some(_) { continue }
+        let a = autopsy.net.Wire.send(autopsy.net.Call { url: url.clone(), headers: "User-Agent: $BROWSER\r\nAccept: application/json, */*;q=0.5\r\n", timeout_ms: 1500, max_bytes: 200_000 }, route) catch {
+            _ => {
+                Jar.put("rest|$name", "1", 30)
+                continue
+            }
+        }
+        if (try judge(a)) is .Err(_) || a.status != 200 {
+            Jar.put("rest|$name", "1", 300)
+            continue
+        }
+        let v = std.json.Value.parse_bytes(a.body) catch { _ => continue }
+        let out: Vec<str> = []
+        if dig(v, "1") is .Some(items) {
+            for i in 0..std.num.min(items.len(), 8) {
+                if items.at_view(i) is .Some(item) && item.as_str() is .Some(s) { if !s.contains("\n") && s.len() < 200 && std.text.lower(s) != std.text.lower(want) { out.push(s) } }
+            }
+        }
+        if !out.is_empty() {
+            Jar.put(slot, std.text.join(out, "\n"), 600)
+            return out
+        }
+    }
+    []
+}
+
+priv fn split_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in s.split("\n") { if !l.is_empty() { out.push(l.clone()) } }
+    out
+}

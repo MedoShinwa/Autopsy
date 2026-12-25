@@ -1,0 +1,581 @@
+/// A pool of liquid that really moves: about eight particles in every cell of a grid carry the
+/// blood, and the grid keeps it from being squeezed (the FLIP method). Solid letters push it aside.
+namespace film
+
+/// One particle: place in cells, speed in cells per second.
+@derive(Copy)
+pub struct Grain {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub u: f32
+    pub v: f32
+    pub w: f32
+}
+
+/// What one worker adds up before the sums are joined.
+struct Tally {
+    /// Sum of speeds and sum of weights, in turn.
+    u: Vec<f32>
+    v: Vec<f32>
+    w: Vec<f32>
+    n: Vec<f32>
+}
+
+/// How a solid moves, in world units.
+@derive(Copy)
+pub struct Push {
+    pub body: Body
+    pub speed: simd<f32, 4>
+    pub spin: simd<f32, 4>
+}
+
+pub struct Pool {
+    pub nx: u64
+    pub ny: u64
+    pub nz: u64
+    pub dx: f32
+    pub ox: f32
+    pub oy: f32
+    pub oz: f32
+    pub grains: Vec<Grain>
+    /// Speeds on the faces between cells.
+    u: Vec<f32>
+    v: Vec<f32>
+    w: Vec<f32>
+    u0: Vec<f32>
+    v0: Vec<f32>
+    w0: Vec<f32>
+    /// 0 air, 1 blood, 2 solid.
+    pub kind: Vec<u8>
+    /// Which body fills a solid cell, plus one.
+    owner: Vec<u8>
+    /// Particles per cell.
+    pub crowd: Vec<f32>
+    red: Vec<f32>
+    black: Vec<f32>
+    /// 1 / number of neighbours that are not solid, for cells with blood.
+    share: Vec<f32>
+    goal: Vec<f32>
+    tallies: Vec<Tally>
+    steps: u64 = 0
+    /// Waves die out this many cells from the walls.
+    pub quiet: f32 = 14.0
+    /// Particles thrown in from outside. As many are taken from the bottom, so the pool does not rise.
+    debt: u64 = 0
+}
+
+/// No pool.
+pub fn Pool.none() -> Pool {
+    Pool { nx: 0, ny: 0, nz: 0, dx: 1.0, ox: 0.0, oy: 0.0, oz: 0.0, grains: [], u: [], v: [], w: [], u0: [], v0: [], w0: [], kind: [], owner: [], crowd: [], red: [], black: [], share: [], goal: [], tallies: [] }
+}
+
+/// A pool `wx` by `wz` wide around the origin, from `low` to `high`, with its surface at 0.
+pub fn Pool.fill(wx: f32, wz: f32, low: f32, high: f32, dx: f32) -> Pool {
+    let nx = (wx / dx).to_u64()
+    let ny = ((high - low) / dx).to_u64()
+    let nz = (wz / dx).to_u64()
+    let n = (nx + 1) * (ny + 1) * (nz + 1)
+    let p = Pool {
+        nx, ny, nz, dx, ox: wx * -0.5, oy: low, oz: wz * -0.5, grains: [],
+        u: zeros(n), v: zeros(n), w: zeros(n), u0: zeros(n), v0: zeros(n), w0: zeros(n),
+        kind: [0 for _ in 0..n], owner: [0 for _ in 0..n], crowd: zeros(n), red: zeros(n), black: zeros(n), share: zeros(n), goal: zeros(n), tallies: [],
+    }
+    for _ in 0..2u64 { p.tallies.push(Tally { u: zeros(n * 2), v: zeros(n * 2), w: zeros(n * 2), n: zeros(n) }) }
+    let top = (0.0 - low) / dx
+    for k in 1..nz - 1 { for j in 1..ny { for i in 1..nx - 1 {
+        if j.to_f32() > top { continue }
+        for q in 0..8u64 {
+            let a = grain(i.to_i32(), j.to_i32(), (k * 8 + q).to_i32())
+            let b = grain(j.to_i32(), k.to_i32(), (i * 8 + q).to_i32())
+            let c = grain(k.to_i32(), i.to_i32(), (j * 8 + q).to_i32())
+            let g = Grain {
+                x: i.to_f32() + 0.25 + 0.5 * (q & 1).to_f32() + (a - 0.5) * 0.42,
+                y: j.to_f32() + 0.25 + 0.5 * (q >> 1 & 1).to_f32() + (b - 0.5) * 0.42,
+                z: k.to_f32() + 0.25 + 0.5 * (q >> 2).to_f32() + (c - 0.5) * 0.42,
+                u: 0.0, v: 0.0, w: 0.0,
+            }
+            if g.y < top { p.grains.push(g) }
+        }
+    } } }
+    p
+}
+
+fn zeros(n: u64) -> Vec<f32> { [0.0 for _ in 0..n] }
+
+@inline(always)
+fn Pool.at(p: Pool, i: u64, j: u64, k: u64) -> u64 { (k * (p.ny + 1) + j) * (p.nx + 1) + i }
+
+/// Moves the pool on by `dt` seconds.
+pub fn Pool.step(mut p: Pool, dt: f32, pushes: [Push], fields: [Field], gravity: f32) needs { std.tasks.Tasks } {
+    if p.steps % 12 == 0 { p.tidy() }
+    p.steps += 1
+    p.place(pushes, fields)
+    p.gather()
+    p.force(dt, gravity, pushes)
+    p.squeeze(dt, pushes)
+    p.reach_out()
+    p.carry(dt, pushes, fields)
+}
+
+/// Sorts particles by cell, so neighbours in space are neighbours in memory.
+fn Pool.tidy(mut p: Pool) {
+    let sx = p.nx + 1
+    let sy = p.ny + 1
+    if p.debt > 0 {
+        let low: u64 = 0
+        for g in p.grains { if g.y < 3.2 { low += 1 } }
+        if low > p.debt * 2 {
+            let every = p.debt.to_f32() / low.to_f32()
+            let rest: Vec<Grain> = Vec.with_capacity(p.grains.len())
+            let i: i32 = 0
+            for g in p.grains {
+                i += 1
+                if g.y < 3.2 && grain(i, p.steps.to_i32(), 17) < every { continue }
+                rest.push(g)
+            }
+            p.grains = move rest
+            p.debt = 0
+        }
+    }
+    let counts: Vec<u32> = [0 for _ in 0..sx * sy * (p.nz + 1) + 1]
+    for g in p.grains { counts[(g.z.to_u64() * sy + g.y.to_u64()) * sx + g.x.to_u64() + 1] += 1 }
+    for i in 1..counts.len() { counts[i] += counts[i - 1] }
+    let out: Vec<Grain> = [Grain { x: 0.0, y: 0.0, z: 0.0, u: 0.0, v: 0.0, w: 0.0 } for _ in 0..p.grains.len()]
+    for g in p.grains {
+        let c = (g.z.to_u64() * sy + g.y.to_u64()) * sx + g.x.to_u64()
+        out[counts[c].to_u64()] = g
+        counts[c] += 1
+    }
+    p.grains = move out
+}
+
+/// Marks the cells that solids fill.
+fn Pool.place(mut p: Pool, pushes: [Push], fields: [Field]) needs { std.tasks.Tasks } {
+    let sx = p.nx + 1
+    let sy = p.ny + 1
+    let nx = p.nx
+    let ny = p.ny
+    let nz = p.nz
+    let dx = p.dx
+    let o = vec(p.ox, p.oy, p.oz)
+    std.tasks.par_for_chunks_mut<u8>(mut p.owner.items.view_of_mut(), sx * sy, { k: u64, mut slab: [u8] =>
+        for i in 0..slab.len() { slab[i] = 0 }
+        let z = (k.to_f32() + 0.5) * dx + vz(o)
+        for q in 0..pushes.len() {
+            let b = pushes[q].body
+            let r = ((b.hx * b.hx + b.hy * b.hy + b.thick * b.thick).sqrt() + 0.05) * b.size
+            let c = b.at + times(b.turn.out(vec(b.cx, b.cy, 0.0)), b.size)
+            if (z - vz(c)).abs() > r { continue }
+            let i0 = keep((vx(c) - r - vx(o)) / dx, 0.0, nx.to_f32()).to_u64()
+            let i1 = keep((vx(c) + r - vx(o)) / dx + 1.0, 0.0, nx.to_f32()).to_u64()
+            let j0 = keep((vy(c) - r - vy(o)) / dx, 0.0, ny.to_f32()).to_u64()
+            let j1 = keep((vy(c) + r - vy(o)) / dx + 1.0, 0.0, ny.to_f32()).to_u64()
+            for j in j0..j1 {
+                for i in i0..i1 {
+                    let w = vec((i.to_f32() + 0.5) * dx + vx(o), (j.to_f32() + 0.5) * dx + vy(o), z)
+                    let l = times(b.turn.into(w - b.at), 1.0 / b.size)
+                    if (vx(l) - b.cx).abs() > b.hx + 0.02 || (vy(l) - b.cy).abs() > b.hy + 0.02 || vz(l).abs() > b.thick + 0.02 { continue }
+                    if shape_at(fields[b.field], b, l) < 0.0 { slab[j * sx + i] = q.to_u8() + 1 }
+                }
+            }
+        }
+        // The walls of the box.
+        for j in 0..=ny { for i in 0..=nx {
+            if i == 0 || j == 0 || k == 0 || i + 1 >= nx || k + 1 >= nz || j + 1 >= ny { slab[j * sx + i] = 255 }
+        } }
+    })
+}
+
+/// Particle speeds onto the grid.
+fn Pool.gather(mut p: Pool) needs { std.tasks.Tasks } {
+    let sx = p.nx + 1
+    let slab = sx * (p.ny + 1)
+    let half = (p.grains.len() + 1) / 2
+    let grains: [Grain] = p.grains
+    std.tasks.par_for_chunks_mut<Tally>(mut p.tallies.items.view_of_mut(), 1, { c: u64, mut one: [Tally] =>
+        for t in mut one {
+            for i in 0..t.u.len() { t.u[i] = 0.0 }
+            for i in 0..t.v.len() { t.v[i] = 0.0 }
+            for i in 0..t.w.len() { t.w[i] = 0.0 }
+            for i in 0..t.n.len() { t.n[i] = 0.0 }
+            for q in c * half..std.num.min((c + 1) * half, grains.len()) {
+                let g = grains[q]
+                t.n[(g.z.to_u64() * (slab / sx) + g.y.to_u64()) * sx + g.x.to_u64()] += 1.0
+                splat(mut t.u, sx, slab, g.x, g.y - 0.5, g.z - 0.5, g.u)
+                splat(mut t.v, sx, slab, g.x - 0.5, g.y, g.z - 0.5, g.v)
+                splat(mut t.w, sx, slab, g.x - 0.5, g.y - 0.5, g.z, g.w)
+            }
+        }
+    })
+    let a: view Tally = p.tallies[0]
+    let b: view Tally = p.tallies[1]
+    join(mut p.u, a.u, b.u, slab)
+    join(mut p.v, a.v, b.v, slab)
+    join(mut p.w, a.w, b.w, slab)
+    std.tasks.par_for_chunks_mut<f32>(mut p.crowd.items.view_of_mut(), slab, { c: u64, mut s: [f32] => for i in 0..s.len() { s[i] = a.n[c * slab + i] + b.n[c * slab + i] } })
+    let crowd: [f32] = p.crowd
+    let owner: [u8] = p.owner
+    std.tasks.par_for_chunks_mut<u8>(mut p.kind.items.view_of_mut(), slab, { c: u64, mut s: [u8] =>
+        for i in 0..s.len() { s[i] = if owner[c * slab + i] != 0 { 2 } else if crowd[c * slab + i] > 0.0 { 1 } else { 0 } }
+    })
+}
+
+/// Marks a face nobody has written to.
+priv const NONE: f32 = 1000000000.0
+
+fn join(mut to: Vec<f32>, a: Vec<f32>, b: Vec<f32>, slab: u64) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut<f32>(mut to.items.view_of_mut(), slab, { c: u64, mut s: [f32] =>
+        for i in 0..s.len() {
+            let q = (c * slab + i) * 2
+            let k = a[q + 1] + b[q + 1]
+            s[i] = if k > 0.00001 { (a[q] + b[q]) / k } else { NONE }
+        }
+    })
+}
+
+@inline(always)
+fn splat(mut to: Vec<f32>, sx: u64, slab: u64, x: f32, y: f32, z: f32, value: f32) {
+    let i = x.to_u64()
+    let j = y.to_u64()
+    let l = z.to_u64()
+    let a = x - i.to_f32()
+    let b = y - j.to_f32()
+    let c = z - l.to_f32()
+    let q = l * slab + j * sx + i
+    let w00 = (1.0 - b) * (1.0 - c)
+    let w10 = b * (1.0 - c)
+    let w01 = (1.0 - b) * c
+    let w11 = b * c
+    put(mut to, q, w00 * (1.0 - a), value)
+    put(mut to, q + 1, w00 * a, value)
+    put(mut to, q + sx, w10 * (1.0 - a), value)
+    put(mut to, q + sx + 1, w10 * a, value)
+    put(mut to, q + slab, w01 * (1.0 - a), value)
+    put(mut to, q + slab + 1, w01 * a, value)
+    put(mut to, q + slab + sx, w11 * (1.0 - a), value)
+    put(mut to, q + slab + sx + 1, w11 * a, value)
+}
+
+@inline(always)
+fn put(mut to: Vec<f32>, i: u64, w: f32, value: f32) { to[i * 2] += w * value; to[i * 2 + 1] += w }
+
+/// The speed of body `o` (plus one) at a point given in cells, in cells per second.
+fn Pool.solid_speed(p: Pool, pushes: [Push], o: u8, x: f32, y: f32, z: f32) -> simd<f32, 4> {
+    if o == 0 || o == 255 { return vec(0.0, 0.0, 0.0) }
+    let b = pushes[o.to_u64() - 1]
+    let c = b.body.at + times(b.body.turn.out(vec(b.body.cx, b.body.cy, 0.0)), b.body.size)
+    let r = vec(x * p.dx + p.ox, y * p.dx + p.oy, z * p.dx + p.oz) - c
+    times(b.speed + cross(b.spin, r), 1.0 / p.dx)
+}
+
+/// Gravity, and faces next to solids move with the solids.
+fn Pool.force(mut p: Pool, dt: f32, gravity: f32, pushes: [Push]) {
+    p.u0 = p.u.clone()
+    p.v0 = p.v.clone()
+    p.w0 = p.w.clone()
+    let sx = p.nx + 1
+    let slab = sx * (p.ny + 1)
+    let pull = gravity * dt / p.dx
+    for i in 0..p.v.len() { if p.v[i] != NONE { p.v[i] -= pull } }
+    for k in 1..p.nz { for j in 1..p.ny { for i in 1..p.nx {
+        let q = k * slab + j * sx + i
+        let me = p.owner[q]
+        let l = p.owner[q - 1]
+        let d = p.owner[q - sx]
+        let b = p.owner[q - slab]
+        if me == 0 && l == 0 && d == 0 && b == 0 { continue }
+        let x = i.to_f32()
+        let y = j.to_f32()
+        let z = k.to_f32()
+        if me != 0 || l != 0 { p.u[q] = vx(p.solid_speed(pushes, if me != 0 { me } else { l }, x, y + 0.5, z + 0.5)) }
+        if me != 0 || d != 0 { p.v[q] = vy(p.solid_speed(pushes, if me != 0 { me } else { d }, x + 0.5, y, z + 0.5)) }
+        if me != 0 || b != 0 { p.w[q] = vz(p.solid_speed(pushes, if me != 0 { me } else { b }, x + 0.5, y + 0.5, z)) }
+    } } }
+}
+
+@inline(always)
+fn real(x: f32) -> f32 { if x == NONE { 0.0 } else { x } }
+
+/// Finds the pressure that stops blood from being squeezed, and applies it.
+fn Pool.squeeze(mut p: Pool, dt: f32, pushes: [Push]) needs { std.tasks.Tasks } {
+    let sx = p.nx + 1
+    let slab = sx * (p.ny + 1)
+    let nx = p.nx
+    let ny = p.ny
+    let nz = p.nz
+    {
+        let u: [f32] = p.u
+        let v: [f32] = p.v
+        let w: [f32] = p.w
+        let kind: [u8] = p.kind
+        let crowd: [f32] = p.crowd
+        std.tasks.par_for_chunks_mut<f32>(mut p.goal.items.view_of_mut(), slab, { k: u64, mut s: [f32] =>
+            for i in 0..s.len() { s[i] = 0.0 }
+            if k == 0 || k >= nz { return }
+            for j in 1..ny { for i in 1..nx {
+                let q = k * slab + j * sx + i
+                if kind[q] != 1 { continue }
+                let div = real(u[q + 1]) - real(u[q]) + real(v[q + sx]) - real(v[q]) + real(w[q + slab]) - real(w[q])
+                // Crowded cells push outwards a little, so no blood is lost.
+                let extra = keep((crowd[q] - 11.0) * 1.5, 0.0, 12.0)
+                s[j * sx + i] = extra - div
+            } }
+        })
+        std.tasks.par_for_chunks_mut<f32>(mut p.share.items.view_of_mut(), slab, { k: u64, mut s: [f32] =>
+            for i in 0..s.len() { s[i] = 0.0 }
+            if k == 0 || k >= nz { return }
+            for j in 1..ny { for i in 1..nx {
+                let q = k * slab + j * sx + i
+                if kind[q] != 1 { continue }
+                let n: f32 = 0.0
+                if kind[q - 1] != 2 { n += 1.0 }
+                if kind[q + 1] != 2 { n += 1.0 }
+                if kind[q - sx] != 2 { n += 1.0 }
+                if kind[q + sx] != 2 { n += 1.0 }
+                if kind[q - slab] != 2 { n += 1.0 }
+                if kind[q + slab] != 2 { n += 1.0 }
+                s[j * sx + i] = if n > 0.0 { 1.0 / n } else { 0.0 }
+            } }
+        })
+    }
+    // Pressures of the last step are a good first guess, except where blood has left.
+    for i in 0..p.red.len() { if p.share[i] == 0.0 { p.red[i] = 0.0; p.black[i] = 0.0 } }
+    for round in 0..46u64 {
+        let over: f32 = if round < 4 { 1.3 } else { 1.86 }
+        relax(mut p.red, p.black, p.share, p.goal, sx, slab, ny, nz, 0, over)
+        relax(mut p.black, p.red, p.share, p.goal, sx, slab, ny, nz, 1, over)
+    }
+    let red: [f32] = p.red
+    let black: [f32] = p.black
+    let kind: [u8] = p.kind
+    let owner: [u8] = p.owner
+    std.tasks.par_for_chunks_mut<f32>(mut p.u.items.view_of_mut(), slab, { k: u64, mut s: [f32] => slope(mut s, red, black, kind, owner, k, sx, slab, ny, nz, 1) })
+    std.tasks.par_for_chunks_mut<f32>(mut p.v.items.view_of_mut(), slab, { k: u64, mut s: [f32] => slope(mut s, red, black, kind, owner, k, sx, slab, ny, nz, sx) })
+    std.tasks.par_for_chunks_mut<f32>(mut p.w.items.view_of_mut(), slab, { k: u64, mut s: [f32] => slope(mut s, red, black, kind, owner, k, sx, slab, ny, nz, slab) })
+}
+
+/// One round over every second cell.
+fn relax(mut to: Vec<f32>, other: Vec<f32>, share: Vec<f32>, goal: Vec<f32>, sx: u64, slab: u64, ny: u64, nz: u64, odd: u64, over: f32) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut<f32>(mut to.items.view_of_mut(), slab * 8, { c: u64, mut s: [f32] =>
+        let o: [f32] = other
+        let sh: [f32] = share
+        let go: [f32] = goal
+        for m in 0..s.len() / slab {
+            let k = c * 8 + m
+            if k == 0 || k >= nz { continue }
+            for j in 1..ny {
+                let i = 1 + ((j + k + odd) & 1)
+                let row = k * slab + j * sx
+                while i < sx - 1 {
+                    let q = row + i
+                    let e = sh[q]
+                    if e > 0.0 {
+                        let next = (o[q - 1] + o[q + 1] + o[q - sx] + o[q + sx] + o[q - slab] + o[q + slab] + go[q]) * e
+                        let at = m * slab + j * sx + i
+                        s[at] += over * (next - s[at])
+                    }
+                    i += 2
+                }
+            }
+        }
+    })
+}
+
+fn slope(mut s: [f32], red: [f32], black: [f32], kind: [u8], owner: [u8], k: u64, sx: u64, slab: u64, ny: u64, nz: u64, back: u64) {
+    if k == 0 || k >= nz { return }
+    for j in 1..ny { for i in 1..sx - 1 {
+        let q = k * slab + j * sx + i
+        let a = kind[q]
+        let b = kind[q - back]
+        let at = j * sx + i
+        if a == 2 || b == 2 { continue }
+        if a != 1 && b != 1 { s[at] = NONE; continue }
+        // Red and black never hold the same cell, so the sum is the value.
+        s[at] = real(s[at]) - (red[q] + black[q] - red[q - back] - black[q - back])
+    } }
+}
+
+/// Gives the air near the blood the speed of the blood, so particles can move into it.
+fn Pool.reach_out(mut p: Pool) needs { std.tasks.Tasks } {
+    let sx = p.nx + 1
+    let slab = sx * (p.ny + 1)
+    for _ in 0..3u64 {
+        spread(mut p.u, sx, slab, p.ny, p.nz)
+        spread(mut p.v, sx, slab, p.ny, p.nz)
+        spread(mut p.w, sx, slab, p.ny, p.nz)
+    }
+    for i in 0..p.u.len() { if p.u[i] == NONE { p.u[i] = 0.0 } }
+    for i in 0..p.v.len() { if p.v[i] == NONE { p.v[i] = 0.0 } }
+    for i in 0..p.w.len() { if p.w[i] == NONE { p.w[i] = 0.0 } }
+}
+
+fn spread(mut to: Vec<f32>, sx: u64, slab: u64, ny: u64, nz: u64) needs { std.tasks.Tasks } {
+    let old = to.clone()
+    std.tasks.par_for_chunks_mut<f32>(mut to.items.view_of_mut(), slab, { k: u64, mut s: [f32] =>
+        if k == 0 || k >= nz { return }
+        let o: [f32] = old
+        for j in 1..ny { for i in 1..sx - 1 {
+            let q = k * slab + j * sx + i
+            if o[q] != NONE { continue }
+            let sum: f32 = 0.0
+            let n: f32 = 0.0
+            if o[q - 1] != NONE { sum += o[q - 1]; n += 1.0 }
+            if o[q + 1] != NONE { sum += o[q + 1]; n += 1.0 }
+            if o[q - sx] != NONE { sum += o[q - sx]; n += 1.0 }
+            if o[q + sx] != NONE { sum += o[q + sx]; n += 1.0 }
+            if o[q - slab] != NONE { sum += o[q - slab]; n += 1.0 }
+            if o[q + slab] != NONE { sum += o[q + slab]; n += 1.0 }
+            if n > 0.0 { s[j * sx + i] = sum / n }
+        } }
+    })
+}
+
+@inline(always)
+fn pick(f: [f32], sx: u64, slab: u64, x: f32, y: f32, z: f32) -> f32 {
+    let i = x.to_u64()
+    let j = y.to_u64()
+    let l = z.to_u64()
+    let a = x - i.to_f32()
+    let b = y - j.to_f32()
+    let c = z - l.to_f32()
+    let q = l * slab + j * sx + i
+    mix(mix(mix(f[q], f[q + 1], a), mix(f[q + sx], f[q + sx + 1], a), b), mix(mix(f[q + slab], f[q + slab + 1], a), mix(f[q + slab + sx], f[q + slab + sx + 1], a), b), c)
+}
+
+/// The same for the old grid, where untouched faces count as the new value.
+@inline(always)
+fn pick_old(f: [f32], now: [f32], sx: u64, slab: u64, x: f32, y: f32, z: f32) -> f32 {
+    let i = x.to_u64()
+    let j = y.to_u64()
+    let l = z.to_u64()
+    let a = x - i.to_f32()
+    let b = y - j.to_f32()
+    let c = z - l.to_f32()
+    let q = l * slab + j * sx + i
+    mix(mix(mix(was(f, now, q), was(f, now, q + 1), a), mix(was(f, now, q + sx), was(f, now, q + sx + 1), a), b), mix(mix(was(f, now, q + slab), was(f, now, q + slab + 1), a), mix(was(f, now, q + slab + sx), was(f, now, q + slab + sx + 1), a), b), c)
+}
+
+@inline(always)
+fn was(f: [f32], now: [f32], q: u64) -> f32 { let v = f[q]; if v == NONE { now[q] } else { v } }
+
+/// Grid speeds back to the particles, and the particles move.
+fn Pool.carry(mut p: Pool, dt: f32, pushes: [Push], fields: [Field]) needs { std.tasks.Tasks } {
+    let sx = p.nx + 1
+    let slab = sx * (p.ny + 1)
+    let u: [f32] = p.u
+    let v: [f32] = p.v
+    let w: [f32] = p.w
+    let u0: [f32] = p.u0
+    let v0: [f32] = p.v0
+    let w0: [f32] = p.w0
+    let owner: [u8] = p.owner
+    let hx = p.nx.to_f32() - 1.02
+    let hy = p.ny.to_f32() - 1.02
+    let hz = p.nz.to_f32() - 1.02
+    let o = vec(p.ox, p.oy, p.oz)
+    let dx = p.dx
+    let ex = p.nx.to_f32()
+    let ez = p.nz.to_f32()
+    let quiet = p.quiet
+    std.tasks.par_for_chunks_mut<Grain>(mut p.grains.items.view_of_mut(), 16384, { _c: u64, mut part: [Grain] =>
+        for g in mut part {
+            let nu = pick(u, sx, slab, g.x, g.y - 0.5, g.z - 0.5)
+            let nv = pick(v, sx, slab, g.x - 0.5, g.y, g.z - 0.5)
+            let nw = pick(w, sx, slab, g.x - 0.5, g.y - 0.5, g.z)
+            let k: f32 = 0.965
+            g.u = mix(nu, g.u + nu - pick_old(u0, u, sx, slab, g.x, g.y - 0.5, g.z - 0.5), k)
+            g.v = mix(nv, g.v + nv - pick_old(v0, v, sx, slab, g.x - 0.5, g.y, g.z - 0.5), k)
+            g.w = mix(nw, g.w + nw - pick_old(w0, w, sx, slab, g.x - 0.5, g.y - 0.5, g.z), k)
+            // Halfway there, look again which way the grid flows.
+            let mx = keep(g.x + nu * dt * 0.5, 1.02, hx)
+            let my = keep(g.y + nv * dt * 0.5, 1.02, hy)
+            let mz = keep(g.z + nw * dt * 0.5, 1.02, hz)
+            let x = keep(g.x + pick(u, sx, slab, mx, my - 0.5, mz - 0.5) * dt, 1.02, hx)
+            let y = keep(g.y + pick(v, sx, slab, mx - 0.5, my, mz - 0.5) * dt, 1.02, hy)
+            let z = keep(g.z + pick(w, sx, slab, mx - 0.5, my - 0.5, mz) * dt, 1.02, hz)
+            g.x = x
+            g.y = y
+            g.z = z
+            // Waves die out before they reach the edge of the box.
+            let edge = least(least(x, ex - x), least(z, ez - z))
+            if edge < quiet { let q = 1.0 - (quiet - edge) * 0.010; g.u *= q; g.v *= q; g.w *= q }
+            let own = owner[(z.to_u64() * (slab / sx) + y.to_u64()) * sx + x.to_u64()]
+            if own != 0 && own != 255 {
+                // Inside a solid: out along its slope.
+                let b = pushes[own.to_u64() - 1].body
+                let l = times(b.turn.into(vec(x * dx, y * dx, z * dx) + o - b.at), 1.0 / b.size)
+                let f: view Field = fields[b.field]
+                let e = shape_at(f, b, l)
+                if e < 0.0 {
+                    let h: f32 = 0.01
+                    let n = unit(vec(shape_at(f, b, l + vec(h, 0.0, 0.0)) - shape_at(f, b, l - vec(h, 0.0, 0.0)), shape_at(f, b, l + vec(0.0, h, 0.0)) - shape_at(f, b, l - vec(0.0, h, 0.0)), shape_at(f, b, l + vec(0.0, 0.0, h)) - shape_at(f, b, l - vec(0.0, 0.0, h))))
+                    let m = times(b.turn.out(n), (0.004 - e) * b.size / dx)
+                    g.x = keep(x + vx(m), 1.02, hx)
+                    g.y = keep(y + vy(m), 1.02, hy)
+                    g.z = keep(z + vz(m), 1.02, hz)
+                }
+            }
+        }
+    })
+}
+
+/// A sheet of blood thrown up around an oval, as when something slams into the surface.
+/// `age` runs from 0 to 1 while the sheet is being thrown.
+pub fn Pool.throw(mut p: Pool, cx: f32, cz: f32, rx: f32, rz: f32, up: f32, out: f32, age: f32, dt: f32, seed: i32) {
+    let around = 2.0 * std.f32.PI * ((rx * rx + rz * rz) * 0.5).sqrt() / p.dx
+    let layers = up * dt / p.dx
+    // Eight particles per cell in a sheet of this many cells.
+    let sheet = most(0.125 / p.dx, 1.4)
+    let n = (around * layers * 8.0 * sheet).to_u64() + 1
+    for q in 0..n {
+        let e = (q + p.steps * 7919).to_i32()
+        let a = (q.to_f32() + grain(e, 1, seed)) / n.to_f32() * 2.0 * std.f32.PI
+        let (sn, cs) = a.sin_cos()
+        // Some places throw higher: they become the fingers of the crown.
+        let f = 0.5 + 0.5 * vx(swell(cs * 2.6 + seed.to_f32() * 3.7, sn * 2.6, seed)) + 0.28 * vx(swell(cs * 7.5, sn * 7.5 + seed.to_f32(), seed + 50))
+        let k = (0.62 + 0.62 * f) * (1.0 - 0.45 * age) * (0.94 + 0.12 * grain(e, 5, seed))
+        let thick = (grain(e, 2, seed) - 0.5) * sheet * p.dx
+        let x = cx + cs * (rx + thick)
+        let z = cz + sn * (rz + thick)
+        let y = 0.02 + grain(e, 3, seed) * up * dt
+        let l = 1.0 / (cs * cs / (rx * rx) + sn * sn / (rz * rz)).sqrt()
+        let nx = cs / rx * l
+        let nz = sn / rz * l
+        let g = Grain {
+            x: (x - p.ox) / p.dx, y: (y - p.oy) / p.dx, z: (z - p.oz) / p.dx,
+            u: (nx * out * k + (grain(e, 6, seed) - 0.5) * 0.5) / p.dx, v: up * k / p.dx, w: (nz * out * k + (grain(e, 7, seed) - 0.5) * 0.5) / p.dx,
+        }
+        if g.x > 2.0 && g.z > 2.0 && g.x < p.nx.to_f32() - 2.0 && g.z < p.nz.to_f32() - 2.0 { p.grains.push(g); p.debt += 1 }
+    }
+}
+
+/// Blood running off a solid that has come out of the pool: a few streams, always at the same places.
+pub fn Pool.drip(mut p: Pool, b: Body, f: Field, speed: simd<f32, 4>, flow: f32) {
+    for site in 0..30i32 {
+        // A place on the lower edge of the shape.
+        let u = b.cx + (grain(site, 1, 77) * 2.0 - 1.0) * b.hx
+        let v = b.cy + (grain(site, 2, 77) * 2.0 - 1.0) * b.hy
+        for _ in 0..12 {
+            let e = f.at(u, v)
+            let gx = (f.at(u + 0.01, v) - f.at(u - 0.01, v)) * 50.0
+            let gy = (f.at(u, v + 0.01) - f.at(u, v - 0.01)) * 50.0
+            u -= gx * e
+            v -= gy * e
+        }
+        // Not into the lens: only the outside of the ring and the handle.
+        if f.at(u, v).abs() > 0.02 || u * u + v * v < 0.36 { continue }
+        let strong = flow * (0.35 + 1.3 * grain(site, 4, 77))
+        let much = strong * 5.0
+        let n = much.to_u64() + (if grain(site, p.steps.to_i32(), 78) < much - much.floor() { 1 } else { 0 })
+        for q in 0..n {
+            let e = (q + p.steps * 31).to_i32()
+            let r = 0.05 * grain(e, site, 80).sqrt()
+            let (sn, cs) = (grain(e, site, 81) * 6.2831853).sin_cos()
+            let w = b.at + times(b.turn.out(vec(u, v - 0.02, (grain(site, 5, 77) - 0.5) * b.thick * 1.6)), b.size) + vec(cs * r, (grain(e, site, 82) - 0.5) * 0.06, sn * r)
+            if vy(w) < 0.12 { continue }
+            let g = Grain { x: (vx(w) - p.ox) / p.dx, y: (vy(w) - p.oy) / p.dx, z: (vz(w) - p.oz) / p.dx, u: vx(speed) / p.dx, v: (vy(speed) * 0.7 - 0.3) / p.dx, w: vz(speed) / p.dx }
+            if g.x > 2.0 && g.z > 2.0 && g.x < p.nx.to_f32() - 2.0 && g.z < p.nz.to_f32() - 2.0 && g.y < p.ny.to_f32() - 2.0 { p.grains.push(g); p.debt += 1 }
+        }
+    }
+}

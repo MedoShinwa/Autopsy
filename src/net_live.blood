@@ -1,0 +1,526 @@
+/// `Wire.Live`: sockets, TLS and the small keep-alive pool behind `Wire`.
+namespace autopsy.net
+
+/// Idle connections are reused for this long, then closed.
+priv const IDLE_NS: u64 = 20_000_000_000
+priv const MAX_IDLE: u64 = 8
+priv const READ_STEP: u64 = 16_384
+
+/// A connection nobody is using, and what it is connected to.
+priv struct Idle {
+    key: str
+    since: u64
+    sock: http.Socket
+}
+
+priv struct Pool {
+    idle: Vec<Idle>
+}
+
+priv fn pool_take(mut p: Pool, key: str, now: u64, mut stale: Vec<Idle>) -> Option<http.Socket> {
+    let keep = Vec.new_linear<Idle>()
+    let found = Vec.new_linear<Idle>()
+    let held = std.mem.replace<Vec<Idle>>(mut p.idle, Vec.new_linear<Idle>())
+    Vec.drain_with<Idle>(move held) { move one =>
+        if now - std.num.min(one.since, now) > IDLE_NS {
+            stale.push_linear(move one)
+        } else if found.is_empty_linear() && one.key == key {
+            found.push_linear(move one)
+        } else {
+            keep.push_linear(move one)
+        }
+    }
+    let empty = std.mem.replace<Vec<Idle>>(mut p.idle, move keep)
+    Vec.drain_with<Idle>(move empty) { move one => stale.push_linear(move one) }
+    let first = try found.pop_linear()
+    Vec.drain_with<Idle>(move found) { move one => stale.push_linear(move one) }
+    match move first {
+        .Ok(one) => {
+            let Idle { sock, .. } = move one
+            .Some(move sock)
+        },
+        .Err(_) => .None,
+    }
+}
+
+priv fn close_idle(move v: Vec<Idle>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    Vec.drain_with<Idle>(move v) { move one =>
+        let Idle { sock, .. } = move one
+        sock.close_before(0)
+    }
+}
+
+priv fn close_pool(move p: std.sync.Shared<std.sync.Mutex<Pool>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    std.sync.Shared.release_mutex_with<Pool>(move p) { move left =>
+        let Pool { idle } = move left
+        close_idle(move idle)
+    }
+}
+
+priv fn net_err(fault: Fault, detail: str) -> NetError { NetError { fault, detail: detail.clone() } }
+
+priv fn io_err(e: std.sys.IoError, fault: Fault) -> NetError {
+    if e.kind is .TimedOut { net_err(.Timeout, "timed out") } else { net_err(fault, "${e.kind}") }
+}
+
+/// Connects to `host:port`, trying IPv4 addresses before IPv6 ones. Only a proxy may be private.
+priv fn dial(host: str, port: u16, allow_private: bool, deadline: u64) -> std.os.Fd
+    needs { http.HostLookup, std.sys.Net, std.sys.Clock } fails { NetError }
+{
+    let found = http.HostLookup.resolve(host) catch { _ => fail net_err(.Dns, "cannot resolve $host") }
+    let addrs: Vec<str> = []
+    for pass in 0..2u64 {
+        for a in found {
+            let v6 = a.contains(":")
+            if v6 != (pass == 1) { continue }
+            if !allow_private && http.is_private(a) { fail net_err(.Private, "$host is a private address") }
+            addrs.push(a.clone())
+        }
+    }
+    if addrs.is_empty() { fail net_err(.Dns, "no address for $host") }
+    let last = net_err(.Connect, "cannot connect to $host")
+    let n = std.num.min(addrs.len(), 4)
+    for i in 0..n {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail net_err(.Timeout, "timed out connecting to $host") }
+        let share = (deadline - now) / (n - i)
+        let addr = std.sys.SocketAddr.parse_ip(addrs[i], port) catch { _ => continue }
+        let wait = std.os.Timespec { sec: (share / 1_000_000_000).to_i64(), nsec: (share % 1_000_000_000).to_i64() }
+        let got = try std.sys.Net.connect(addr, .Some(wait))
+        match move got {
+            .Ok(fd) => return move fd,
+            .Err(e) => { last = io_err(e, .Connect) },
+        }
+    }
+    fail last
+}
+
+/// A non-blocking socket talking to a proxy before anything else uses it.
+priv struct ProxyTalk {
+    poll: std.sys.Poller
+    events: Vec<std.sys.PollEvent> = []
+    deadline: u64
+}
+
+priv fn talk_wait(mut t: ProxyTalk) needs { std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let got = http.poll.wait_until(mut t.poll, mut t.events, .Some(t.deadline)) catch { e => fail io_err(e, .Proxy) }
+    if !(got is .Ready) { fail net_err(.Timeout, "the proxy did not answer in time") }
+}
+
+priv fn talk_send(fd: std.os.Fd, mut t: ProxyTalk, data: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let at: u64 = 0
+    while at < data.len() {
+        let sent = try std.sys.Net.send_from(fd, data, at)
+        match sent {
+            .Ok(n) => { at += n },
+            .Err(e) => {
+                if e.kind is .WouldBlock {
+                    // The kernel buffer holds far more than a proxy greeting, so this is rare.
+                    std.sys.Clock.sleep(std.time.millis(5))
+                    if std.sys.Clock.now() > t.deadline { fail net_err(.Timeout, "the proxy did not answer in time") }
+                } else {
+                    fail io_err(e, .Proxy)
+                }
+            },
+        }
+    }
+}
+
+/// Reads exactly `n` more bytes, so nothing meant for TLS is swallowed.
+priv fn talk_read(fd: std.os.Fd, mut t: ProxyTalk, mut into: std.bytes.Bytes, n: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let goal = into.len() + n
+    while into.len() < goal {
+        let got = try std.sys.Net.recv_upto(fd, mut into, goal - into.len())
+        match got {
+            .Ok(k) => if k == 0 { fail net_err(.Proxy, "the proxy closed the connection") },
+            .Err(e) => if e.kind is .WouldBlock { talk_wait(mut t)? } else { fail io_err(e, .Proxy) },
+        }
+    }
+}
+
+/// `CONNECT host:port` (RFC 9110 9.3.6).
+priv fn http_connect(fd: std.os.Fd, mut t: ProxyTalk, host: str, port: u16, auth: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError }
+{
+    let ask = std.bytes.Bytes.new()
+    ask.push_str("CONNECT $host:$port HTTP/1.1\r\nHost: $host:$port\r\n")
+    if !auth.is_empty() { ask.push_str("Proxy-Authorization: Basic $auth\r\n") }
+    ask.push_str("\r\n")
+    talk_send(fd, mut t, ask)?
+    let head = std.bytes.Bytes.new()
+    while head.len() < 4 || !(head.view_of()[head.len() - 4..] == b"\r\n\r\n"[..]) {
+        if head.len() > 8192 { fail net_err(.Proxy, "the proxy sent an endless reply") }
+        talk_read(fd, mut t, mut head, 1)?
+    }
+    let line = std.text.from_utf8_lossy(head.view_of())
+    if line.len() < 12 || !line.starts_with("HTTP/1.") { fail net_err(.Proxy, "the proxy does not speak HTTP") }
+    let code = std.text.from_utf8_lossy(head.view_of()[9..12])
+    if code == "407" { fail net_err(.Proxy, "the proxy refused the user name or password") }
+    // 502 to 504 speak about the address behind the proxy as well.
+    if !code.starts_with("2") { fail net_err(.Refused, "the proxy answered $code") }
+}
+
+/// SOCKS5 with the host name sent to the proxy, so lookups happen there too (RFC 1928, RFC 1929).
+priv fn socks5_connect(fd: std.os.Fd, mut t: ProxyTalk, host: str, port: u16, user: str, pass: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError }
+{
+    let ask = std.bytes.Bytes.new()
+    if user.is_empty() { ask.push_bytes(b"\x05\x01\x00") } else { ask.push_bytes(b"\x05\x02\x00\x02") }
+    talk_send(fd, mut t, ask)?
+    let reply = std.bytes.Bytes.new()
+    talk_read(fd, mut t, mut reply, 2)?
+    if reply.byte(0) != 5 { fail net_err(.Proxy, "the proxy does not speak SOCKS5") }
+    if reply.byte(1) == 2 {
+        ask.clear()
+        ask.push_byte(1)
+        ask.push_byte(user.len().to_u8())
+        ask.push_str(user)
+        ask.push_byte(pass.len().to_u8())
+        ask.push_str(pass)
+        talk_send(fd, mut t, ask)?
+        reply.clear()
+        talk_read(fd, mut t, mut reply, 2)?
+        if reply.byte(1) != 0 { fail net_err(.Proxy, "the proxy refused the user name or password") }
+    } else if reply.byte(1) != 0 {
+        fail net_err(.Proxy, "the proxy wants a login")
+    }
+    if host.len() > 255 { fail net_err(.BadUrl, "host name too long") }
+    ask.clear()
+    ask.push_bytes(b"\x05\x01\x00\x03")
+    ask.push_byte(host.len().to_u8())
+    ask.push_str(host)
+    ask.push_u16_be(port)
+    talk_send(fd, mut t, ask)?
+    reply.clear()
+    talk_read(fd, mut t, mut reply, 5)?
+    if reply.byte(1) != 0 {
+        let code = reply.byte(1)
+        fail net_err(if code == 2 || code == 4 || code == 5 || code == 6 { .Refused } else { .Proxy }, socks_reason(code))
+    }
+    let rest: u64 = match reply.byte(3) {
+        1 => 4 + 1
+        4 => 16 + 1
+        3 => reply.byte(4).to_u64() + 2
+        _ => fail net_err(.Proxy, "the proxy sent a malformed reply")
+    }
+    talk_read(fd, mut t, mut reply, rest)?
+}
+
+priv fn socks_reason(code: u8) -> str {
+    match code {
+        2 => "the proxy does not allow this connection"
+        3 => "the proxy cannot reach the network"
+        4 => "the proxy cannot reach the host"
+        5 => "the host refused the proxy"
+        _ => "the proxy failed (SOCKS code $code)"
+    }
+}
+
+/// A TCP connection that ends at `host:port`, through `route`.
+priv fn open_tcp(host: str, port: u16, route: Route, deadline: u64) -> std.os.Fd
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError }
+{
+    let (via_host, via_port): (str, u16) = match route.via {
+        .Direct => return dial(host, port, false, deadline)?,
+        .HttpProxy { host: h, port: p, .. } => (h.clone(), p),
+        .Socks5 { host: h, port: p, .. } => (h.clone(), p),
+    }
+    if http.is_private(host) || host == "localhost" { fail net_err(.Private, "$host is a private address") }
+    let fd = dial(via_host, via_port, true, deadline) catch {
+        NetError { fault, detail } => fail net_err(if fault is .Timeout { .Timeout } else { .Proxy }, "proxy: $detail")
+    }
+    let ok = try proxy_hello(fd, host, port, route, deadline)
+    match ok {
+        .Ok(_) => move fd,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+}
+
+priv fn proxy_greet(fd: std.os.Fd, mut talk: ProxyTalk, host: str, port: u16, route: Route)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError }
+{
+    match route.via {
+        .HttpProxy { auth, .. } => http_connect(fd, mut talk, host, port, auth)?,
+        .Socks5 { user, pass, .. } => socks5_connect(fd, mut talk, host, port, user, pass)?,
+        .Direct => (),
+    }
+}
+
+priv fn proxy_hello(fd: std.os.Fd, host: str, port: u16, route: Route, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError }
+{
+    std.sys.Net.set_nonblocking(fd, true) catch { e => fail io_err(e, .Proxy) }
+    let poll = std.sys.Poll.open() catch { e => fail io_err(e, .Proxy) }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable)) catch {
+        e => {
+            std.sys.Poll.close(mut poll) ?? ()
+            fail io_err(e, .Proxy)
+        }
+    }
+    let talk = ProxyTalk { poll, deadline }
+    let ok = try proxy_greet(fd, mut talk, host, port, route)
+    std.sys.Poll.deregister_fd(mut talk.poll, fd.borrow()) ?? ()
+    std.sys.Poll.close(mut talk.poll) ?? ()
+    if ok is .Err(e) { fail e }
+}
+
+/// Loads the system's certificate roots once. They are shared by every handshake after that.
+priv struct Roots { store: Option<std.sync.Shared<tls.TrustStore>> }
+
+priv fn roots_in(mut r: Roots) -> std.sync.Shared<tls.TrustStore> needs { std.sys.TlsRoots } fails { NetError } {
+    if r.store is .None {
+        let loaded = tls.TrustStore.system() catch { _ => fail net_err(.Tls, "cannot read the system's certificates") }
+        if std.os.target_os() == 2u8 {
+            for der in autopsy.roots.common() { let _: Option<()> = try loaded.insert_der(der) }
+        }
+        let old = std.mem.replace<Option<std.sync.Shared<tls.TrustStore>>>(mut r.store, .Some(std.sync.Shared.new(move loaded)))
+        match move old { .None => (), .Some(s) => std.sync.Shared.release(move s) }
+    }
+    match r.store {
+        .Some(s) => std.sync.Shared.share(s)
+        .None => fail net_err(.Tls, "cannot read the system's certificates")
+    }
+}
+
+/// Holding the lock while loading keeps several first requests from each parsing every root.
+priv fn roots_share(cell: std.sync.Shared<std.sync.Mutex<Roots>>) -> std.sync.Shared<tls.TrustStore>
+    needs { std.sys.TlsRoots } fails { NetError }
+{
+    let got: Result<std.sync.Shared<tls.TrustStore>, NetError> = std.sync.Shared.with_mutex(cell, { mut r => try roots_in(mut r) })
+    match move got { .Ok(s) => move s, .Err(e) => fail e }
+}
+
+priv fn close_roots(move cell: std.sync.Shared<std.sync.Mutex<Roots>>) {
+    std.sync.Shared.release_mutex_with<Roots>(move cell) { move r =>
+        let Roots { store } = move r
+        match move store { .None => (), .Some(s) => std.sync.Shared.release(move s) }
+    }
+}
+
+priv fn connect_tls(move fd: std.os.Fd, host: str, move roots: std.sync.Shared<tls.TrustStore>, deadline: u64) -> http.Socket
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { NetError }
+{
+    let ready = try tls_parts(host)
+    match move ready {
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            std.sync.Shared.release(move roots)
+            fail e
+        },
+        .Ok(parts) => {
+            let (name, seed) = move parts
+            let client = tls.Client.from_shared(move name, move roots, ["http/1.1"], [])
+            let hs = tls.io.Handshake.from_client_manual(client, move fd, seed, std.sys.Clock.wall())
+            client.close()
+            http.Socket.handshake(move hs, deadline) catch {
+                std.sys.IoError { kind, .. } => fail net_err(if kind is .TimedOut { .Timeout } else { .Tls }, "secure connection to $host failed: $kind")
+                e => fail net_err(.Tls, "secure connection to $host failed: $e")
+            }
+        },
+    }
+}
+
+priv fn tls_parts(host: str) -> (tls.ServerName, [u8; 32]) needs { std.sys.Random } fails { NetError } {
+    let name = tls.ServerName.parse(host) catch { _ => fail net_err(.BadUrl, "bad host name $host") }
+    let seed = std.sys.Random.bytes(32) catch { _ => fail net_err(.Tls, "no random numbers available") }
+    (name, tls.array32(seed.view_of()))
+}
+
+/// The bytes of one request. Every engine sends the same plain, honest set of headers.
+priv fn request_bytes(call: Call, url: http.Url) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512 + call.body.len())
+    out.push_str(if call.post { "POST " } else { "GET " })
+    out.push_str(url.target)
+    out.push_str(" HTTP/1.1\r\nHost: ")
+    out.push_str(url.host)
+    let usual: u16 = if url.scheme is .Https { 443 } else { 80 }
+    if url.port != usual { out.push_str(":${url.port}") }
+    out.push_str("\r\nAccept-Encoding: gzip\r\nConnection: keep-alive\r\n")
+    out.push_str(call.headers)
+    if call.post { out.push_str("Content-Length: ${call.body.len()}\r\n") }
+    out.push_str("\r\n")
+    if call.post { out.push_str(call.body) }
+    out
+}
+
+priv struct Exchange {
+    answer: Answer
+    reusable: bool
+}
+
+priv fn sock_err(kind: std.sys.IoKind) -> NetError {
+    if kind is .TimedOut { net_err(.Timeout, "no answer in time") } else { net_err(.Broken, "connection lost: $kind") }
+}
+
+/// Reads once into `into`. `false` means the server closed the connection.
+priv fn pull(mut sock: http.Socket, mut into: std.bytes.Bytes, deadline: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError }
+{
+    let n = sock.read(mut into, READ_STEP, deadline) catch {
+        std.sys.IoError { kind, .. } => fail sock_err(kind)
+        _ => fail net_err(.Broken, "the secure connection was cut")
+    }
+    n > 0
+}
+
+priv fn exchange(mut sock: http.Socket, bytes: std.bytes.Bytes, max_bytes: u64, deadline: u64) -> Exchange
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError }
+{
+    sock.write_all(bytes.view_of(), deadline) catch {
+        std.sys.IoError { kind, .. } => fail sock_err(kind)
+        _ => fail net_err(.Broken, "the secure connection was cut")
+    }
+    let garbled = net_err(.Broken, "the server sent a malformed reply")
+    let rx = std.bytes.Bytes.with_capacity(READ_STEP)
+    let interim: u64 = 0
+    let head: http.ReplyHead = loop {
+        let scan: u64 = 0
+        if (try http.scan_head(rx.view_of(), mut scan)).is_ok() {
+            let got = http.parse_reply_head(rx.view_of(), false) catch { _ => fail garbled }
+            if got.status >= 200 { break got }
+            interim += 1
+            if interim > 5 { fail garbled }
+            rx.consume(got.body_start)
+            continue
+        }
+        if rx.len() > 65_536 { fail garbled }
+        if !pull(mut sock, mut rx, deadline)? { fail net_err(.Broken, "the server hung up") }
+    }
+    let http.ReplyHead { status, headers, framing, body_start, minor, .. } = move head
+    rx.consume(body_start)
+    let too_big = net_err(.TooLarge, "the page is larger than ${max_bytes / 1000} kB")
+    let body: Vec<u8> = []
+    let clean = true
+    match framing {
+        .Empty => { clean = rx.is_empty() },
+        .Sized(len) => {
+            if len > max_bytes { fail too_big }
+            while rx.len() < len {
+                if !pull(mut sock, mut rx, deadline)? { fail net_err(.Broken, "the reply was cut short") }
+            }
+            clean = rx.len() == len
+            rx.truncate(len)
+            body = std.bytes.Bytes.into_vec(move rx)
+        },
+        .Chunked => {
+            let decoder = http.ChunkedDecoder.new()
+            let out = std.bytes.Bytes.new()
+            while !decoder.is_done() {
+                if rx.is_empty() && !pull(mut sock, mut rx, deadline)? { fail net_err(.Broken, "the reply was cut short") }
+                let used = decoder.feed_bounded(rx.view_of(), mut out, max_bytes) catch {
+                    http.BodyTooLarge { .. } => fail too_big
+                    _ => fail garbled
+                }
+                if used == 0 && !decoder.is_done() {
+                    if !pull(mut sock, mut rx, deadline)? { fail net_err(.Broken, "the reply was cut short") }
+                } else {
+                    rx.consume(used)
+                }
+            }
+            clean = rx.is_empty()
+            body = std.bytes.Bytes.into_vec(move out)
+        },
+        .UntilClose => {
+            while pull(mut sock, mut rx, deadline)? {
+                if rx.len() > max_bytes { fail too_big }
+            }
+            clean = false
+            body = std.bytes.Bytes.into_vec(move rx)
+        },
+    }
+    let coding = header_in(headers, "Content-Encoding")
+    if !coding.is_empty() && !body.is_empty() {
+        body = http.decode_content(coding, body, max_bytes) catch {
+            http.ResponseError.BodyTooLarge { .. } => fail too_big
+            _ => fail net_err(.Broken, "the reply could not be unpacked")
+        }
+    }
+    let close = std.text.ascii_lower_str(header_in(headers, "Connection")).contains("close")
+    Exchange { answer: Answer { status, headers, body }, reusable: clean && !close && minor == 1 }
+}
+
+pub layer Wire.Live: Wire
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    let pool: std.sync.Shared<std.sync.Mutex<Pool>> = std.sync.Shared.new_mutex(Pool { idle: Vec.new_linear<Idle>() })
+    let roots: std.sync.Shared<std.sync.Mutex<Roots>> = std.sync.Shared.new_mutex(Roots { store: .None })
+    defer close_pool(move pool)
+    defer close_roots(move roots)
+
+    fn send(call: Call, route: Route) -> Answer fails { NetError } { live_send(pool, roots, call, route)? }
+}
+
+priv fn live_send(pool: std.sync.Shared<std.sync.Mutex<Pool>>, roots: std.sync.Shared<std.sync.Mutex<Roots>>, call: Call, route: Route) -> Answer
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { NetError }
+{
+    let url = http.parse_url(call.url) catch { _ => fail net_err(.BadUrl, "not a usable address") }
+    let bytes = request_bytes(call, url)
+    let deadline = http.read_deadline(std.sys.Clock.now(), call.timeout_ms)
+    let secure = url.scheme is .Https
+    let key = "${route.name}|$secure|${url.host}:${url.port}"
+
+    let stale = Vec.new_linear<Idle>()
+    let now = std.sys.Clock.now()
+    let warm = std.sync.Shared.with_mutex(pool, { mut p => pool_take(mut p, key, now, mut stale) })
+    close_idle(move stale)
+    match move warm {
+        .None => (),
+        .Some(sock) => {
+            let got = try exchange(mut sock, bytes, call.max_bytes, deadline)
+            match move got {
+                .Ok(x) => return finish(pool, move sock, move x, key),
+                .Err(e) => {
+                    sock.close_before(0)
+                    // A server may close an idle connection at any time. Only that is worth a retry.
+                    if !(e.fault is .Broken) || call.post { fail e }
+                },
+            }
+        },
+    }
+
+    let anchors: Option<std.sync.Shared<tls.TrustStore>> = if secure { .Some(roots_share(roots)?) } else { .None }
+    let opened = try open_tcp(url.host, url.port, route, deadline)
+    let sock: http.Socket = match move opened {
+        .Err(e) => {
+            match move anchors { .None => (), .Some(a) => std.sync.Shared.release(move a) }
+            fail e
+        },
+        .Ok(fd) => match move anchors {
+            .Some(a) => connect_tls(move fd, url.host, move a, deadline)?,
+            .None => http.Socket.from_fd(move fd) catch { e => fail io_err(e, .Connect) },
+        },
+    }
+    let got = try exchange(mut sock, bytes, call.max_bytes, deadline)
+    match move got {
+        .Ok(x) => finish(pool, move sock, move x, key),
+        .Err(e) => {
+            sock.close_before(0)
+            fail e
+        },
+    }
+}
+
+/// Keeps `sock` for the next request when the server allows it.
+priv fn finish(pool: std.sync.Shared<std.sync.Mutex<Pool>>, move sock: http.Socket, move x: Exchange, key: str) -> Answer
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let Exchange { answer, reusable } = move x
+    if !reusable {
+        sock.close_before(0)
+        return answer
+    }
+    let one = Idle { key: key.clone(), since: std.sys.Clock.now(), sock: move sock }
+    let extra = Vec.new_linear<Idle>()
+    std.sync.Shared.with_mutex(pool, { mut p =>
+        if p.idle.len_linear() >= MAX_IDLE {
+            let old = std.mem.replace<Vec<Idle>>(mut p.idle, Vec.new_linear<Idle>())
+            Vec.drain_with<Idle>(move old) { move x => extra.push_linear(move x) }
+        }
+        p.idle.push_linear(move one)
+    })
+    close_idle(move extra)
+    answer
+}

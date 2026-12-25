@@ -1,0 +1,114 @@
+/// Works out sums typed into the search box, such as `(2+3)*4^2`.
+namespace autopsy
+
+priv struct Sum { src: str, at: u64 = 0, ok: bool = true, depth: u64 = 0 }
+
+/// The value of `q` when it is nothing but a sum, else `""`.
+pub fn sum_text(q: str) -> str {
+    let clean = q.trim()
+    if clean.ends_with("=") { clean = autopsy.net.cut(clean, 0, clean.len() - 1).trim() }
+    if clean.len() < 3 || clean.len() > 200 { return "" }
+    let digits = false
+    let op = false
+    let bs: [u8] = clean
+    for i in 0..bs.len() {
+        let c = bs[i]
+        if c >= '0' && c <= '9' { digits = true; continue }
+        if c == '+' || c == '*' || c == '/' || c == '^' || c == '%' || (c == '-' && i > 0) { op = true; continue }
+        if c == '-' || c == '.' || c == ' ' || c == '(' || c == ')' { continue }
+        return ""
+    }
+    // `555-1234` and `2026-12-24` are not sums anyone wants worked out.
+    if !digits || !op || (clean.contains("-") && !clean.contains(" ") && !clean.contains("(") && !clean.contains("+") && !clean.contains("*")) { return "" }
+    let s = Sum { src: clean }
+    let v = s.add()
+    s.skip()
+    if !s.ok || s.at < s.src.len() || v.is_nan() || v > 1.0e15 || v < -1.0e15 { return "" }
+    let out = std.text.fmt_f64_fixed(v, 8)
+    if out.contains(".") {
+        while out.ends_with("0") { out = autopsy.net.cut(out, 0, out.len() - 1) }
+        if out.ends_with(".") { out = autopsy.net.cut(out, 0, out.len() - 1) }
+    }
+    if out == "-0" { "0" } else { out }
+}
+
+priv fn Sum.skip(mut s: Sum) { while s.at < s.src.len() && s.src.byte(s.at) == ' ' { s.at += 1 } }
+
+priv fn Sum.eat(mut s: Sum, c: u8) -> bool {
+    s.skip()
+    if s.at < s.src.len() && s.src.byte(s.at) == c { s.at += 1; true } else { false }
+}
+
+priv fn Sum.add(mut s: Sum) -> f64 {
+    let v = s.mul()
+    while s.ok {
+        if s.eat('+') { v += s.mul() } else if s.eat('-') { v -= s.mul() } else { break }
+    }
+    v
+}
+
+priv fn Sum.mul(mut s: Sum) -> f64 {
+    let v = s.pow()
+    while s.ok {
+        if s.eat('*') {
+            v *= s.pow()
+        } else if s.eat('/') {
+            let d = s.pow()
+            if d == 0.0 { s.ok = false; break }
+            v = v / d
+        } else if s.eat('%') {
+            let d = s.pow()
+            if d == 0.0 { s.ok = false; break }
+            v = v - d * (v / d).to_i64().to_f64()
+        } else {
+            break
+        }
+    }
+    v
+}
+
+priv fn Sum.pow(mut s: Sum) -> f64 {
+    let v = s.unit()
+    if s.ok && s.eat('^') {
+        s.depth += 1
+        if s.depth > 40 { s.ok = false; return 0.0 }
+        let e = s.pow()
+        s.depth -= 1
+        if e > 1000.0 || e < -1000.0 || e != e.to_i64().to_f64() { s.ok = false; return 0.0 }
+        let n = e.to_i64()
+        let out: f64 = 1.0
+        for _ in 0..(if n < 0 { 0 - n } else { n }).to_u64() { out *= v }
+        if n < 0 {
+            if out == 0.0 { s.ok = false; return 0.0 }
+            return 1.0 / out
+        }
+        return out
+    }
+    v
+}
+
+priv fn Sum.unit(mut s: Sum) -> f64 {
+    s.depth += 1
+    if s.depth > 40 { s.ok = false; return 0.0 }
+    let out: f64 = if s.eat('-') {
+        // -2^2 is -4, as on paper.
+        0.0 - s.pow()
+    } else if s.eat('(') {
+        let v = s.add()
+        if !s.eat(')') { s.ok = false }
+        v
+    } else {
+        s.skip()
+        let from = s.at
+        while s.at < s.src.len() && (s.src.byte(s.at) == '.' || (s.src.byte(s.at) >= '0' && s.src.byte(s.at) <= '9')) { s.at += 1 }
+        let n: Option<f64> = if s.at == from { .None } else { read_f64(autopsy.net.cut(s.src, from, s.at)) }
+        match n { .Some(v) => v, .None => { s.ok = false; 0.0 } }
+    }
+    s.depth -= 1
+    out
+}
+
+priv fn read_f64(t: str) -> Option<f64> {
+    let v: Option<f64> = try std.num.parse_f64(t)
+    v
+}

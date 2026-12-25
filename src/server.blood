@@ -1,0 +1,369 @@
+/// The web server: routes, cookies, and who may call what.
+namespace autopsy.server
+
+/// Every route needs its own number, so a second way to the same page adds this.
+priv const ALSO: u32 = 100
+
+priv const HOME: u32 = 1
+priv const SEARCH: u32 = 2
+priv const SUGGEST: u32 = 3
+priv const ENGINES: u32 = 4
+priv const CONNECT: u32 = 5
+priv const SETTINGS: u32 = 6
+priv const SAVE: u32 = 7
+priv const WAKE: u32 = 8
+priv const STOP: u32 = 9
+priv const MCP: u32 = 10
+priv const MCP_OTHER: u32 = 11
+priv const PREFLIGHT: u32 = 12
+priv const STYLE: u32 = 20
+priv const SCRIPT: u32 = 21
+priv const ICON: u32 = 22
+priv const OPENSEARCH: u32 = 23
+priv const HEALTH: u32 = 24
+priv const ROBOTS: u32 = 25
+
+/// Facts about this program that some pages show.
+pub struct About {
+    pub program: str
+    pub config: str
+}
+
+/// Answers on the network thread: files that never change, and anything unknown.
+pub layer Door: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        for (path, id) in [("/", HOME), ("/search", SEARCH), ("/suggest", SUGGEST), ("/autocompleter", SUGGEST + ALSO), ("/engines", ENGINES), ("/connect", CONNECT), ("/settings", SETTINGS)] {
+            b.add_with_plan(.Get, path, id, .Worker {})?
+        }
+        b.add_with_plan(.Post, "/search", SEARCH + ALSO, .Worker { max_bytes: .Some(16_384) })?
+        b.add_with_plan(.Post, "/settings", SAVE, .Worker { max_bytes: .Some(16_384) })?
+        b.add_with_plan(.Post, "/wake", WAKE, .Worker { max_bytes: .Some(1024) })?
+        b.add_with_plan(.Post, "/stop", STOP, .Worker { max_bytes: .Some(1024) })?
+        b.add_with_plan(.Post, "/mcp", MCP, .Worker { max_bytes: .Some(1_000_000) })?
+        b.add_with_plan(.Get, "/mcp", MCP_OTHER, .Worker {})?
+        b.add_with_plan(.Delete, "/mcp", MCP_OTHER + ALSO, .Worker {})?
+        b.add_with_plan(.Options, "/mcp", PREFLIGHT, .Worker {})?
+        b.add_with_plan(.Options, "/search", PREFLIGHT + ALSO, .Worker {})?
+        for (path, id) in [("/style.css", STYLE), ("/app.js", SCRIPT), ("/icon.svg", ICON), ("/favicon.ico", ICON + ALSO), ("/opensearch.xml", OPENSEARCH), ("/healthz", HEALTH), ("/robots.txt", ROBOTS)] {
+            b.add_with_plan(.Get, path, id, .Discard)?
+        }
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(match if meta.route_id == http.NO_ROUTE { 0 } else { meta.route_id % ALSO } {
+            20 => lasting("text/css; charset=utf-8", autopsy.web.STYLE)
+            21 => lasting("text/javascript; charset=utf-8", autopsy.web.SCRIPT)
+            22 => lasting("image/svg+xml", autopsy.web.ICON_SVG)
+            23 => guard(http.Response.text(200, autopsy.web.opensearch(here(req))).with_content_type("application/opensearchdescription+xml"))
+            24 => guard(http.Response.text(200, "OK"))
+            25 => guard(http.Response.text(200, "User-agent: *\nDisallow: /\n"))
+            _ => guard(http.Response.text(meta.match_status, if meta.match_status == 405 { "This address does not take that kind of request.\n" } else { "There is no page here.\n" }))
+        })
+    }
+}
+
+priv fn lasting(kind: str, body: str) -> http.Response {
+    guard(http.Response.text(200, body.clone()).with_content_type(kind).with_header("Cache-Control", "public, max-age=604800"))
+}
+
+/// Headers every answer carries.
+priv fn guard(move r: http.Response) -> http.Response {
+    r.with_header("X-Content-Type-Options", "nosniff").with_header("Referrer-Policy", "no-referrer").with_header("X-Robots-Tag", "noindex, nofollow")
+}
+
+priv const POLICY: str = "default-src 'none'; img-src 'self' https: http: data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+
+priv fn page(status: u16, body: str) -> http.Response {
+    guard(http.Response.text(status, body.clone()).with_content_type("text/html; charset=utf-8").with_header("Content-Security-Policy", POLICY).with_header("Cache-Control", "no-store"))
+}
+
+priv fn json(body: str) -> http.Response {
+    guard(http.Response.text(200, body.clone()).with_content_type("application/json; charset=utf-8").with_header("Cache-Control", "no-store"))
+}
+
+priv fn go(to: str) -> http.Response { guard(http.Response.empty(303).with_header("Location", to)) }
+
+/// `http://host:port` as the visitor typed it, when that is a plain host name.
+priv fn here(req: http.Request) -> str {
+    let host = req.header("Host") ?? ""
+    let bs: [u8] = host
+    let ok = bs.len() > 0 && bs.len() < 200
+    for c in bs { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == ':' || c == '-' || c == '[' || c == ']' || c == '_') { ok = false } }
+    if !ok { return "http://localhost" }
+    if (req.header("X-Forwarded-Proto") ?? "") == "https" { "https://$host" } else { "http://$host" }
+}
+
+/// Every value of `name` in a query string or form.
+pub fn params(raw: str, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in raw.split("&") {
+        let eq = part.find("=") ?? part.len()
+        let key: str = ""
+        std.enc.push_percent_decode_form_lossy(mut key, autopsy.net.cut(part, 0, eq))
+        if key != name { continue }
+        let value: str = ""
+        if eq < part.len() { std.enc.push_percent_decode_form_lossy(mut value, autopsy.net.cut(part, eq + 1, part.len())) }
+        out.push(value)
+    }
+    out
+}
+
+priv fn param(raw: str, name: str) -> str {
+    let all = params(raw, name)
+    if all.is_empty() { "" } else { all[0].clone() }
+}
+
+/// Builds the search from the address, SearXNG's parameter names included, and the visitor's choices.
+pub fn read_ask(raw: str, p: autopsy.web.Prefs) -> autopsy.Ask {
+    let ask = autopsy.Ask { q: "", safe: p.safe, lang: p.lang.clone(), skip: p.off.clone() }
+    for c in params(raw, "categories") {
+        let comma = c.find(",") ?? c.len()
+        ask.category = autopsy.Category.parse(autopsy.net.cut(c, 0, comma))
+    }
+    // SearXNG's own form sends `category_images=1`.
+    for (c, slug, _) in autopsy.CATEGORIES { if !params(raw, "category_$slug").is_empty() { ask.category = c } }
+    let page = autopsy.number(param(raw, "pageno")) ?? 1
+    ask.page = std.num.clamp(page, 1, 10)
+    let safe = param(raw, "safesearch")
+    if !safe.is_empty() { ask.safe = std.num.min(autopsy.number(safe) ?? ask.safe, 2) }
+    ask.since = autopsy.Since.parse(param(raw, "time_range"))
+    let lang = param(raw, "language")
+    if !lang.is_empty() { ask.lang = autopsy.clean_lang(lang) }
+    for list in params(raw, "engines") {
+        for name in list.split(",") { if autopsy.donor_at(name) is .Some(i) { ask.only.push(autopsy.DONORS[i].name.clone()) } }
+    }
+    ask.q = autopsy.dom.squeeze(autopsy.clip(param(raw, "q"), 500))
+    steer(mut ask)
+    ask
+}
+
+/// `!gh`, `!images` and `:de` steer a search from inside the words themselves.
+pub fn steer(mut ask: autopsy.Ask) {
+    let words: Vec<str> = []
+    for w in ask.q.split(" ") {
+        if w.len() > 1 && w.starts_with("!") {
+            let name = autopsy.net.cut(w, 1, w.len()).replace("_", " ")
+            if autopsy.donor_at(name) is .Some(i) {
+                ask.only.push(autopsy.DONORS[i].name.clone())
+                ask.category = autopsy.DONORS[i].category
+                continue
+            }
+            let c = autopsy.Category.parse(name)
+            if c != .General || name == "general" { ask.category = c; continue }
+        }
+        if w.starts_with(":") && (w.len() == 3 || w.len() == 6) {
+            let l = autopsy.clean_lang(autopsy.net.cut(w, 1, w.len()))
+            if l != "all" { ask.lang = l; continue }
+        }
+        if !w.is_empty() { words.push(w.clone()) }
+    }
+    ask.q = std.text.join(words, " ")
+}
+
+priv fn prefs_of(req: http.Request) -> autopsy.web.Prefs {
+    let jar = req.header("Cookie") ?? ""
+    for part in jar.split(";") {
+        let t = part.trim()
+        if t.starts_with("autopsy=") {
+            let raw: str = ""
+            std.enc.push_percent_decode_lossy(mut raw, autopsy.net.cut(t, 9, t.len()))
+            return autopsy.web.Prefs.parse(raw)
+        }
+    }
+    autopsy.web.Prefs {}
+}
+
+/// Whether a page on `origin` may read answers from here: pages from this network and browser
+/// extensions may, other web sites may not. Without this rule any site someone visits could use
+/// their server.
+pub fn may_call(origin: str, host: str, allowed: Vec<str>) -> bool {
+    if origin.is_empty() || allowed.contains(origin) || allowed.contains("*") { return true }
+    if origin.starts_with("chrome-extension://") || origin.starts_with("moz-extension://") { return true }
+    let mark = (origin.find("://") ?? { return false }) + 3
+    let name = autopsy.net.cut(origin, mark, origin.len())
+    if name == host { return true }
+    if name.starts_with("[") {
+        let close = name.find("]") ?? { return false }
+        return http.is_private(autopsy.net.cut(name, 1, close))
+    }
+    let colon = name.find(":") ?? name.len()
+    let bare = std.text.ascii_lower_str(autopsy.net.cut(name, 0, colon))
+    bare == "localhost" || bare.ends_with(".localhost") || http.is_private(bare) || bare.ends_with(".local") || bare.ends_with(".lan") || bare.ends_with(".ts.net") || (!bare.is_empty() && !bare.contains("."))
+}
+
+/// Whether a form on one of our own pages sent this.
+priv fn is_own_form(req: http.Request) -> bool {
+    let origin = req.header("Origin") ?? ""
+    let host = req.header("Host") ?? ""
+    if !origin.is_empty() && origin != "null" { return origin == "http://$host" || origin == "https://$host" }
+    let site = req.header("Sec-Fetch-Site") ?? "same-origin"
+    site == "same-origin" || site == "none"
+}
+
+priv fn shared(move r: http.Response, req: http.Request, cfg: autopsy.Settings) -> http.Response {
+    let origin = req.header("Origin") ?? ""
+    if origin.is_empty() || !may_call(origin, req.header("Host") ?? "", cfg.allow_origins) { return r }
+    r.with_header("Access-Control-Allow-Origin", origin).with_header("Vary", "Origin").with_header("Access-Control-Expose-Headers", "mcp-session-id, mcp-protocol-version")
+}
+
+priv fn preflight(req: http.Request, cfg: autopsy.Settings) -> http.Response {
+    let asked = req.header("Access-Control-Request-Headers") ?? ""
+    let ok = asked.len() < 1000
+    let bs: [u8] = asked
+    for c in bs { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == ',' || c == ' ') { ok = false } }
+    let names = if ok && !asked.is_empty() { asked } else { "content-type, accept, authorization, mcp-protocol-version, mcp-session-id, last-event-id" }
+    shared(http.Response.empty(204), req, cfg)
+        .with_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+        .with_header("Access-Control-Allow-Headers", names)
+        .with_header("Access-Control-Allow-Private-Network", "true")
+        .with_header("Access-Control-Max-Age", "86400")
+}
+
+/// Answers everything that may take time, on its own thread.
+pub layer Desk(cfg: autopsy.Settings, about: About, stop: http.ServerHandle): http.WorkerHandler
+    needs { autopsy.net.Wire, autopsy.Jar, autopsy.Heart, std.sys.Clock, std.tasks.Tasks }
+{
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let p = prefs_of(req)
+        let query = std.text.from_utf8_lossy(req.query())
+        let form = std.text.from_utf8_lossy(req.body_bytes())
+        // Only someone at this computer may stop it.
+        let can_stop = cfg.listen == "127.0.0.1"
+        .Reply(match if meta.route_id == http.NO_ROUTE { 0 } else { meta.route_id % ALSO } {
+            1 => page(200, autopsy.web.home(p, autopsy.Heart.vitals()))
+            2 => {
+                let raw = if req.method() is .Post && !form.is_empty() { form } else { query }
+                let ask = read_ask(raw, p)
+                let as_json = std.text.ascii_lower_str(param(raw, "format")) == "json"
+                if ask.q.is_empty() {
+                    if as_json { shared(guard(http.Response.text(400, "{\"error\":\"No query\"}").with_content_type("application/json")), req, cfg) } else { page(200, autopsy.web.results(ask, autopsy.Found {}, p)) }
+                } else {
+                    let f = autopsy.search(ask, cfg)
+                    if as_json { shared(json(autopsy.found_json(ask, f)), req, cfg) } else { page(200, autopsy.web.results(ask, f, p)) }
+                }
+            },
+            3 => {
+                let q = param(query, "q")
+                json(autopsy.suggest_json(q, autopsy.suggest(q, cfg))).with_content_type("application/x-suggestions+json; charset=utf-8")
+            },
+            4 => page(200, autopsy.web.engines(p, autopsy.Heart.vitals(), cfg))
+            5 => page(200, autopsy.web.connect(p, here(req), about.program, about.config))
+            6 => page(200, autopsy.web.settings(p, param(query, "saved") == "1", can_stop))
+            7 => {
+                if !is_own_form(req) { return .Reply(page(403, autopsy.web.message(p, "Not allowed", "This form was sent from another site."))) }
+                let on = params(form, "on")
+                let new = autopsy.web.Prefs {
+                    theme: param(form, "theme"), safe: std.num.min(autopsy.number(param(form, "safe")) ?? 1, 2), lang: autopsy.clean_lang(param(form, "lang")),
+                    new_tab: param(form, "new_tab") == "1", pictures: param(form, "pictures") == "1",
+                }
+                if new.theme != "dark" && new.theme != "light" { new.theme = "" }
+                for i in 0..autopsy.DONORS.len() { if !on.contains(autopsy.DONORS[i].name) { new.off.push(autopsy.DONORS[i].name.clone()) } }
+                // The cookie names engines by shortcut to stay small.
+                let short = autopsy.web.Prefs { off: [], ..new.clone() }
+                for n in new.off { if autopsy.donor_at(n) is .Some(i) { short.off.push(autopsy.DONORS[i].bang.clone()) } }
+                let value: str = ""
+                std.url.encode_component(mut value, short.cookie())
+                go("/settings?saved=1").with_header("Set-Cookie", "autopsy=$value; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax")
+            },
+            8 => {
+                if !is_own_form(req) { return .Reply(page(403, autopsy.web.message(p, "Not allowed", "This form was sent from another site."))) }
+                autopsy.Heart.revive()
+                go("/engines")
+            },
+            9 => {
+                if !can_stop || !is_own_form(req) { return .Reply(page(403, autopsy.web.message(p, "Not allowed", "Autopsy can only be stopped from the computer it runs on."))) }
+                stop.shutdown()
+                page(200, autopsy.web.message(p, "Autopsy has stopped", "Start the program again to search."))
+            },
+            10 => {
+                let origin = req.header("Origin") ?? ""
+                if !may_call(origin, req.header("Host") ?? "", cfg.allow_origins) {
+                    return .Reply(guard(http.Response.text(403, "Pages from ${autopsy.clip(origin, 100)} may not use this server. Add it to allow_origins in the settings file.\n")))
+                }
+                match autopsy.mcp.handle(req.body_bytes(), cfg) {
+                    .Some(answer) => shared(json(answer), req, cfg)
+                    .None => shared(guard(http.Response.empty(202)), req, cfg)
+                }
+            },
+            11 => shared(guard(http.Response.text(405, "Send MCP messages with POST.\n").with_header("Allow", "POST, OPTIONS")), req, cfg)
+            12 => preflight(req, cfg)
+            _ => guard(http.Response.text(404, "There is no page here.\n"))
+        })
+    }
+}
+
+/// Turns `127.0.0.1` into the number the listener wants.
+pub fn listen_addr(s: str) -> Option<u32> {
+    match http.parse_ip(if s == "localhost" { "127.0.0.1" } else { s }) {
+        .Some(.V4 { addr }) => .Some(addr)
+        _ => .None
+    }
+}
+
+pub fn bind(cfg: autopsy.Settings) -> (http.BoundServer, http.ServerHandle) needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = listen_addr(cfg.listen) ?? http.LOOPBACK
+    http.BoundServer.bind(http.ServerConfig {
+        addr, port: cfg.port, max_conns: 256, drain_ms: 800,
+        config: http.Config { max_body: 1_000_000, idle_ms: 30_000, queue_at_cap: true },
+    })?
+}
+
+/// Serves until the handle says stop, or Ctrl+C when `watch` is set.
+pub fn run(move srv: http.BoundServer, handle: http.ServerHandle, cfg: autopsy.Settings, about: About, watch: bool)
+    needs { autopsy.net.Wire, autopsy.Jar, autopsy.Heart, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    if !watch { return work(move srv, handle, cfg, about, .None)? }
+    // Watching starts before the worker threads, because they inherit which signals are held back.
+    let opened = try std.sys.Signals.open([.Int, .Term])
+    match move opened {
+        .Err(_) => work(move srv, handle, cfg, about, .None)?,
+        .Ok(w) => {
+            defer w.close() ?? ()
+            work(move srv, handle, cfg, about, .Some(w))?
+        },
+    }
+}
+
+priv fn work(move srv: http.BoundServer, handle: http.ServerHandle, cfg: autopsy.Settings, about: About, signals: Option<view std.sys.SignalWatcher>)
+    needs { autopsy.net.Wire, autopsy.Jar, autopsy.Heart, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    let made = try http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: 128 }, workers: std.num.clamp(cfg.workers, 1, 32) })
+    let pool: http.WorkerPool = match move made {
+        .Ok(p) => move p,
+        .Err(_) => {
+            srv.close()
+            fail std.sys.io(.Invalid, "worker threads")
+        },
+    }
+    let ended: Result<(), std.sys.IoError> = provide { http.SseHub.None, Desk(cfg, about, handle) } {
+        scope {
+            let workers = fork { pool.run() }
+            let ended: Result<(), std.sys.IoError> = provide { http.WorkerLane.FromPool(pool), Door, http.Ticker.None, http.PipeLane.None } {
+                try {
+                    serve_until(move srv, signals)?
+                    .Ok(())
+                } catch {
+                    std.sys.IoError { path, kind } => .Err(std.sys.IoError { path: path.clone(), kind })
+                    why => .Err(std.sys.io(.Invalid, "routes: $why"))
+                }
+            }
+            pool.close()
+            workers.join_ok()
+            ended
+        }
+    }
+    pool.release()
+    match ended { .Ok(_) => (), .Err(err) => fail err }
+}
+
+priv fn serve_until(move srv: http.BoundServer, signals: Option<view std.sys.SignalWatcher>)
+    needs { http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
+    fails { std.sys.IoError, http.RouteConflict }
+{
+    match signals {
+        .None => srv.run()?,
+        .Some(w) => srv.run_on_signals(w)?,
+    }
+}

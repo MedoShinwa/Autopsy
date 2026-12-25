@@ -1,0 +1,107 @@
+namespace autopsy
+
+/// A pretend internet. `plan` lists `host=answer` pairs; hosts it does not name hang up.
+priv layer FakeNet(plan: Vec<(str, str)>, seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>): autopsy.net.Wire {
+    fn send(call: autopsy.net.Call, route: autopsy.net.Route) -> autopsy.net.Answer fails { autopsy.net.NetError } {
+        let host = host_of(call.url)
+        std.sync.Shared.with_mutex(seen, { mut s => s.push("${route.name} $host") })
+        let way = "${route.name}/$host"
+        for (name, answer) in plan {
+            if name != host && name != way { continue }
+            if answer == "429" { return autopsy.net.Answer { status: 429, headers: "Retry-After: 120\r\n", body: [] } }
+            if answer == "403" { return autopsy.net.Answer { status: 403, headers: "", body: std.bytes.of_str("Please solve this CAPTCHA") } }
+            return autopsy.net.Answer { status: 200, headers: "", body: std.bytes.of_str(answer) }
+        }
+        fail autopsy.net.NetError { fault: .Broken, detail: "unplugged" }
+    }
+}
+
+priv const YEP: str = r#"["Ok",{"results":[{"url":"https://one.example/a?utm_source=yep","title":"One","snippet":"first <b>hit</b>"},{"url":"https://two.example/","title":"Two","snippet":"second"}]}]"#
+priv const PURILI: str = r#"{"results":[{"url":"https://two.example","title":"Two again","description":"a longer description of the second page"},{"url":"https://three.example/","title":"Three","description":"third"}]}"#
+priv const MWMBL: str = r#"[{"url":"https://four.example/","title":[{"value":"Fo","is_bold":true},{"value":"ur","is_bold":false}],"extract":[{"value":"fourth","is_bold":false}]}]"#
+
+priv fn run(plan: Vec<(str, str)>, ask: Ask, cfg: Settings, times: u64, mut seen_out: Vec<str>) -> Found needs { std.sys.Clock, std.tasks.Tasks } {
+    let seen: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    let out = Found {}
+    provide { FakeNet(plan, seen), Jar.Memory, Heart.Beating(1_000_000) } {
+        for _ in 0..times { out = search(ask, cfg) }
+    }
+    seen_out.append_cloned(std.sync.Shared.with_mutex(seen, { s => s.clone() }))
+    std.sync.Shared.release_mutex(move seen)
+    out
+}
+
+test "when the big engines refuse, others take their place in the same search" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let plan: Vec<(str, str)> = [
+            ("google.com", "429"), ("cse.google.com", "429"), ("html.duckduckgo.com", "403"), ("bing.com", "429"),
+            ("search.yahoo.com", "429"), ("search.gmx.com", "403"), ("privacywall.org", "429"), ("findborg.com", "429"),
+            ("api.yep.com", YEP), ("puri.li", PURILI), ("api.mwmbl.org", MWMBL),
+        ]
+        let seen: Vec<str> = []
+        let f = run(plan, Ask { q: "blood" }, Settings {}, 1, mut seen)
+        assert f.results.len() >= 3
+        assert !f.offline
+        assert f.age == .Fresh
+        assert f.samples.any({ s => s.clot is .Some(.Limited(120)) })
+        assert f.samples.any({ s => s.clot is .Some(.Captcha) })
+        let urls: Vec<str> = []
+        for r in f.results { urls.push(r.hit.url.clone()) }
+        assert urls.contains("https://one.example/a")
+    }
+}
+
+test "results from several engines are merged and ranked" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let seen: Vec<str> = []
+        let ask = Ask { q: "blood", only: ["yep", "purili"] }
+        let f = run([("api.yep.com", YEP), ("puri.li", PURILI)], ask, Settings {}, 1, mut seen)
+        assert f.results.len() == 3
+        assert f.results[0].hit.url == "https://two.example/" || f.results[0].hit.url == "https://two.example"
+        assert f.results[0].engines.len() == 2
+        assert f.results[0].hit.text == "a longer description of the second page"
+    }
+}
+
+test "asking twice costs one request" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let seen: Vec<str> = []
+        let f = run([("api.yep.com", YEP)], Ask { q: "blood", only: ["yep"] }, Settings {}, 5, mut seen)
+        assert f.age == .Cached
+        assert f.results.len() == 2
+        assert seen.len() == 1
+    }
+}
+
+test "a limited engine continues over the owner's proxy" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let seen: Vec<str> = []
+        let proxy = autopsy.net.parse_proxy("socks5://127.0.0.1:9050")?
+        let cfg = Settings { proxies: [proxy] }
+        let f = run([("direct/api.yep.com", "429"), ("socks5 127.0.0.1:9050/api.yep.com", YEP)], Ask { q: "blood", only: ["yep"] }, cfg, 1, mut seen)
+        assert f.results.len() == 2
+        assert seen.len() == 2
+        assert seen[0] == "direct api.yep.com"
+        assert seen[1] == "socks5 127.0.0.1:9050 api.yep.com"
+    }
+}
+
+test "without a connection nobody is blamed" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let seen: Vec<str> = []
+        let f = run([], Ask { q: "blood", only: ["yep", "purili"] }, Settings {}, 2, mut seen)
+        assert f.offline
+        assert f.results.is_empty()
+        // Both searches really tried, so nothing was put to rest by the first.
+        assert seen.len() == 4
+    }
+}
+
+test "with every engine limited the wait is reported" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let seen: Vec<str> = []
+        let f = run([("api.yep.com", "429")], Ask { q: "blood", only: ["yep"] }, Settings {}, 1, mut seen)
+        assert f.results.is_empty()
+        assert f.wait > 100 && f.wait <= 120
+    }
+}

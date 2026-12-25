@@ -1,0 +1,446 @@
+/// The pages people see. Everything works without scripts; the script only adds comfort.
+namespace autopsy.web
+
+/// What one visitor chose, kept in a cookie in their browser.
+@derive(Eq, Show)
+pub struct Prefs {
+    /// `""` follows the system.
+    pub theme: str = ""
+    pub safe: u64 = 1
+    pub lang: str = "all"
+    pub new_tab: bool = false
+    pub pictures: bool = true
+    pub off: Vec<str> = []
+}
+
+pub fn Prefs.cookie(p: Prefs) -> str {
+    "t=${p.theme}&s=${p.safe}&l=${p.lang}&n=${if p.new_tab { "1" } else { "0" }}&p=${if p.pictures { "1" } else { "0" }}&o=${autopsy.form(std.text.join(p.off, "."))}"
+}
+
+pub fn Prefs.parse(raw: str) -> Prefs {
+    let p = Prefs {}
+    for part in raw.split("&") {
+        let eq = part.find("=") ?? { continue }
+        let key = autopsy.net.cut(part, 0, eq)
+        let value: str = ""
+        std.enc.push_percent_decode_form_lossy(mut value, autopsy.net.cut(part, eq + 1, part.len()))
+        match key {
+            "t" => if value == "dark" || value == "light" { p.theme = value }
+            "s" => { p.safe = std.num.min(autopsy.number(value) ?? 1, 2) }
+            "l" => { p.lang = autopsy.clean_lang(value) }
+            "n" => { p.new_tab = value == "1" }
+            "p" => { p.pictures = value != "0" }
+            "o" => for name in value.split(".") { if autopsy.donor_at(name) is .Some(i) { p.off.push(autopsy.DONORS[i].name.clone()) } }
+            _ => ()
+        }
+    }
+    p
+}
+
+/// Appends `s` so that it is safe inside text and inside a quoted attribute.
+pub fn esc(mut o: str, s: str) {
+    let bs: [u8] = s
+    let from: u64 = 0
+    for i in 0..bs.len() {
+        let swap: str = match bs[i] { '&' => "&amp;", '<' => "&lt;", '>' => "&gt;", '"' => "&quot;", '\'' => "&#39;", _ => "" }
+        if !swap.is_empty() {
+            o.push(s[from..i])
+            o.push(swap)
+            from = i + 1
+        }
+    }
+    o.push(s[from..bs.len()])
+}
+
+pub fn e(s: str) -> str {
+    let o: str = ""
+    esc(mut o, s)
+    o
+}
+
+priv fn head(mut o: str, title: str, p: Prefs) {
+    let theme: str = if p.theme.is_empty() { "" } else { " data-theme=\"${p.theme}\"" }
+    o.push("<!doctype html>\n<html lang=\"en\"$theme><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>")
+    esc(mut o, title)
+    o.push("</title><meta name=\"referrer\" content=\"no-referrer\"><link rel=\"icon\" type=\"image/svg+xml\" href=\"/icon.svg\"><link rel=\"stylesheet\" href=\"/style.css?v=${autopsy.VERSION}\"><link rel=\"search\" type=\"application/opensearchdescription+xml\" title=\"Autopsy\" href=\"/opensearch.xml\"><script defer src=\"/app.js?v=${autopsy.VERSION}\"></script></head>")
+}
+
+priv fn tube(mut o: str, ask: autopsy.Ask, focus: bool) {
+    o.push("<form class=\"tube\" action=\"/search\" role=\"search\"><a class=\"stopper\" href=\"/\" title=\"Autopsy home\" aria-label=\"Autopsy home\">")
+    o.push(MARK_SVG)
+    o.push("</a><div class=\"glass\"><input type=\"search\" name=\"q\" value=\"")
+    esc(mut o, ask.q)
+    o.push("\" placeholder=\"Search the web\" aria-label=\"Search\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" maxlength=\"500\" dir=\"auto\" role=\"combobox\" aria-expanded=\"false\" aria-controls=\"ideas\" aria-autocomplete=\"list\"${if focus { " autofocus" } else { "" }}>")
+    if ask.category != .General { o.push("<input type=\"hidden\" name=\"categories\" value=\"${ask.category.slug()}\">") }
+    o.push("<button>Search</button></div><ul class=\"ideas\" id=\"ideas\" role=\"listbox\" aria-label=\"Suggestions\" hidden></ul></form>")
+}
+
+pub fn home(p: Prefs, v: autopsy.Vitals) -> str {
+    let o: str = ""
+    head(mut o, "Autopsy", p)
+    o.push("<body class=\"home\"><header class=\"plasma\"><nav><a href=\"/engines\">Engines</a><a href=\"/connect\">Connect</a><a href=\"/settings\">Settings</a></nav>")
+    o.push(WORDMARK)
+    o.push("</header><main class=\"cells\">")
+    tube(mut o, autopsy.Ask { q: "" }, true)
+    o.push("<ul class=\"places\">")
+    for (_, slug, label) in autopsy.CATEGORIES {
+        if slug == "general" { continue }
+        o.push("<li><a href=\"/search?categories=${autopsy.form(slug)}\">$label</a></li>")
+    }
+    o.push("</ul><p class=\"state\">")
+    let rest: u64 = 0
+    for pulse in v.pulses { if pulse.resting(v.now) && !pulse.key.starts_with("route|") && !pulse.key.starts_with("=") { rest += 1 } }
+    let total = companies()
+    if rest == 0 {
+        o.push("All $total engines are ready. When one refuses, another takes its place.")
+    } else {
+        o.push("${total - std.num.min(rest, total)} of $total engines are ready and ${if rest == 1 { "1 is" } else { "$rest are" }} resting. <a href=\"/engines\">See which</a>")
+    }
+    o.push("</p></main></body></html>")
+    o
+}
+
+/// How many separate engine companies need no key.
+pub fn companies() -> u64 {
+    let n: u64 = 0
+    for i in 0..autopsy.DONORS.len() {
+        if !autopsy.DONORS[i].key.is_empty() { continue }
+        let new = true
+        for k in 0..i { if autopsy.DONORS[k].group == autopsy.DONORS[i].group { new = false; break } }
+        if new { n += 1 }
+    }
+    n
+}
+
+/// The address of `ask` with other settings.
+pub fn link(ask: autopsy.Ask, category: autopsy.Category, page: u64) -> str {
+    let o = "/search?q=${autopsy.form(ask.q)}"
+    if category != .General { o.push("&categories=${autopsy.form(category.slug())}") }
+    if page > 1 { o.push("&pageno=$page") }
+    if ask.since.days() > 0 { o.push("&time_range=${ask.since.slug()}") }
+    o.push("&safesearch=${ask.safe}&language=${ask.lang}")
+    if !ask.only.is_empty() { o.push("&engines=${autopsy.form(std.text.join(ask.only, ","))}") }
+    o
+}
+
+priv fn bar(mut o: str, ask: autopsy.Ask, tabs: bool) {
+    o.push("<a class=\"skip\" href=\"#main\">Skip to the content</a><header class=\"bar${if tabs { "" } else { " bare" }}\"><div class=\"in\"><div class=\"top\">")
+    tube(mut o, ask, false)
+    o.push("<nav><a href=\"/engines\">Engines</a><a href=\"/connect\">Connect</a><a href=\"/settings\">Settings</a></nav></div>")
+    if tabs {
+        o.push("<nav class=\"tabs\" aria-label=\"Kinds of results\">")
+        for (c, _, label) in autopsy.CATEGORIES {
+            let plain = autopsy.Ask { only: [], ..ask.clone() }
+            o.push("<a href=\"${e(link(plain, c, 1))}\"${if c == ask.category { " aria-current=\"page\"" } else { "" }}>$label</a>")
+        }
+        o.push("</nav>")
+    }
+    o.push("</div></header>")
+}
+
+priv fn option(mut o: str, value: str, label: str, now: str) {
+    o.push("<option value=\"$value\"${if value == now { " selected" } else { "" }}>$label</option>")
+}
+
+pub const LANGUAGES: [(str, str); 27] = [
+    ("all", "Any language"), ("ar", "\u{627}\u{644}\u{639}\u{631}\u{628}\u{64a}\u{629}"), ("cs", "\u{10c}e\u{161}tina"), ("da", "Dansk"), ("de", "Deutsch"), ("el", "\u{395}\u{3bb}\u{3bb}\u{3b7}\u{3bd}\u{3b9}\u{3ba}\u{3ac}"),
+    ("en", "English"), ("en-GB", "English (UK)"), ("es", "Espa\u{f1}ol"), ("fa", "\u{641}\u{627}\u{631}\u{633}\u{6cc}"), ("fi", "Suomi"), ("fr", "Fran\u{e7}ais"), ("he", "\u{5e2}\u{5d1}\u{5e8}\u{5d9}\u{5ea}"), ("hi", "\u{939}\u{93f}\u{928}\u{94d}\u{926}\u{940}"), ("hu", "Magyar"),
+    ("id", "Indonesia"), ("it", "Italiano"), ("ja", "\u{65e5}\u{672c}\u{8a9e}"), ("ko", "\u{d55c}\u{ad6d}\u{c5b4}"), ("nl", "Nederlands"), ("pl", "Polski"), ("pt-BR", "Portugu\u{ea}s (Brasil)"), ("ru", "\u{420}\u{443}\u{441}\u{441}\u{43a}\u{438}\u{439}"), ("sv", "Svenska"), ("tr", "T\u{fc}rk\u{e7}e"),
+    ("uk", "\u{423}\u{43a}\u{440}\u{430}\u{457}\u{43d}\u{441}\u{44c}\u{43a}\u{430}"), ("zh", "\u{4e2d}\u{6587}"),
+]
+
+priv fn languages(mut o: str, now: str) {
+    let known = false
+    for (code, label) in LANGUAGES {
+        if code == now { known = true }
+        option(mut o, code, label, now)
+    }
+    if !known { option(mut o, now, now, now) }
+}
+
+priv fn filters(mut o: str, ask: autopsy.Ask, f: autopsy.Found) {
+    o.push("<form class=\"filters\" action=\"/search\"><input type=\"hidden\" name=\"q\" value=\"${e(ask.q)}\">")
+    if ask.category != .General { o.push("<input type=\"hidden\" name=\"categories\" value=\"${ask.category.slug()}\">") }
+    if !ask.only.is_empty() { o.push("<input type=\"hidden\" name=\"engines\" value=\"${e(std.text.join(ask.only, ","))}\">") }
+    o.push("<select name=\"time_range\" aria-label=\"Age of results\">")
+    for (value, label) in [("", "Any time"), ("day", "Past day"), ("week", "Past week"), ("month", "Past month"), ("year", "Past year")] { option(mut o, value, label, ask.since.slug()) }
+    o.push("</select><select name=\"language\" aria-label=\"Language\">")
+    languages(mut o, ask.lang)
+    o.push("</select><select name=\"safesearch\" aria-label=\"Safe search\">")
+    for (value, label) in [("0", "Safe search off"), ("1", "Safe search moderate"), ("2", "Safe search strict")] { option(mut o, value, label, "${ask.safe}") }
+    o.push("</select><button>Apply</button>")
+    if !ask.q.is_empty() && !f.results.is_empty() {
+        let age: str = match f.age { .Fresh => "in ${tenths(f.ms)} s", .Cached => "from memory", .Stale => "from an earlier search" }
+        o.push("<span class=\"count\">${f.results.len()} results $age</span>")
+    }
+    o.push("</form>")
+}
+
+priv fn tenths(ms: u64) -> str { "${ms / 1000}.${ms % 1000 / 100}" }
+
+priv fn engine_words(r: autopsy.Ranked) -> str {
+    let names: Vec<str> = []
+    for n in r.engines { if autopsy.donor_at(n) is .Some(i) { names.push(autopsy.DONORS[i].label.clone()) } }
+    std.text.join(names, ", ")
+}
+
+/// A page address the way people read it: `example.com/docs/start`.
+priv fn where_text(url: str) -> str {
+    let mark = (url.find("://") ?? { return url.clone() }) + 3
+    let path_at = url.find_from("/", mark) ?? url.len()
+    let stop = url.find("?") ?? url.len()
+    let path: str = if path_at < stop { autopsy.net.cut(url, path_at, stop) } else { "" }
+    let decoded: str = ""
+    std.enc.push_percent_decode_lossy(mut decoded, path)
+    let clean = decoded.replace("/", " \u{203a} ").trim()
+    if clean.ends_with("\u{203a}") { clean = autopsy.net.cut(clean, 0, clean.len() - 3).trim() }
+    autopsy.clip("${autopsy.host_of(url)} $clean".trim(), 120)
+}
+
+pub fn results(ask: autopsy.Ask, f: autopsy.Found, p: Prefs) -> str {
+    let o: str = std.text.with_capacity(4000 + f.results.len() * 900)
+    head(mut o, if ask.q.is_empty() { "${ask.category.label()} search \u{2013} Autopsy" } else { "${ask.q} \u{2013} Autopsy" }, p)
+    o.push("<body>")
+    bar(mut o, ask, true)
+    let wide = ask.category is .Images
+    o.push("<main id=\"main\" class=\"wrap${if wide { " wide" } else { "" }}\">")
+    filters(mut o, ask, f)
+    o.push("<div>")
+    let away: str = if p.new_tab { " target=\"_blank\" rel=\"noopener noreferrer\"" } else { " rel=\"noreferrer\"" }
+    let sum = autopsy.sum_text(ask.q)
+    if !sum.is_empty() && ask.page == 1 { o.push("<p class=\"answer\"><output>= ${e(sum)}</output></p>") }
+    if ask.q.is_empty() {
+        o.push("<div class=\"note\"><h2>Type something to search ${std.text.ascii_lower_str(ask.category.label())}</h2><p>You can also start a search with an engine's shortcut, such as <b>!gh</b> for GitHub or <b>!yt</b> for YouTube.</p></div>")
+    } else if f.results.is_empty() && sum.is_empty() {
+        nothing(mut o, ask, f)
+    } else if f.age is .Stale {
+        o.push("<div class=\"note\" style=\"margin-bottom:24px\"><h2>These are from an earlier search</h2><p>${e(autopsy.mcp.empty_note(autopsy.Found { offline: f.offline, wait: f.wait }))}</p></div>")
+    }
+    if wide {
+        o.push("<ul class=\"grid\">")
+        for r in f.results {
+            let src: str = if r.hit.thumb.is_empty() { r.hit.image.clone() } else { r.hit.thumb.clone() }
+            if src.is_empty() { continue }
+            o.push("<li data-pic><a href=\"${e(r.hit.url)}\"$away>")
+            if p.pictures { o.push("<img loading=\"lazy\" data-try alt=\"\" src=\"${e(src)}\">") }
+            o.push("<span dir=\"auto\">${e(if r.hit.title.is_empty() { autopsy.host_of(r.hit.url) } else { r.hit.title.clone() })}</span></a><small>${e(autopsy.host_of(r.hit.url))}${if r.hit.note.is_empty() { "" } else { ", ${e(r.hit.note)}" }}</small></li>")
+        }
+        o.push("</ul>")
+    } else {
+        o.push("<ol class=\"hits\">")
+        for r in f.results {
+            let pic = p.pictures && !r.hit.thumb.is_empty()
+            o.push("<li class=\"hit${if pic { " pic" } else { "" }}\"><div><span class=\"where\">${e(where_text(r.hit.url))}</span><h2 dir=\"auto\"><a href=\"${e(r.hit.url)}\"$away>")
+            esc(mut o, r.hit.title)
+            o.push("</a></h2>")
+            if !r.hit.text.is_empty() { o.push("<p dir=\"auto\">${e(r.hit.text)}</p>") }
+            o.push("<div class=\"by\">")
+            let facts: Vec<str> = []
+            if !r.hit.date.is_empty() { facts.push(e(r.hit.date)) }
+            if !r.hit.note.is_empty() { facts.push(e(r.hit.note)) }
+            facts.push(if r.engines.len() > 1 { "<b>${e(engine_words(r))} agree</b>" } else { e(engine_words(r)) })
+            o.push(std.text.join(facts, ". "))
+            o.push("</div></div>")
+            if pic { o.push("<a href=\"${e(r.hit.url)}\"$away tabindex=\"-1\" aria-hidden=\"true\"><img loading=\"lazy\" data-try alt=\"\" src=\"${e(r.hit.thumb)}\"></a>") }
+            o.push("</li>")
+        }
+        o.push("</ol>")
+    }
+    if !f.results.is_empty() || ask.page > 1 {
+        o.push("<nav class=\"more\" aria-label=\"Pages\">")
+        if ask.page > 1 { o.push("<a href=\"${e(link(ask, ask.category, ask.page - 1))}\">Page ${ask.page - 1}</a>") }
+        if !f.results.is_empty() && ask.page < 10 { o.push("<a href=\"${e(link(ask, ask.category, ask.page + 1))}\">Page ${ask.page + 1}</a>") }
+        o.push("</nav>")
+    }
+    o.push("</div>")
+    side(mut o, ask, f, p, away)
+    o.push("</main></body></html>")
+    o
+}
+
+priv fn nothing(mut o: str, ask: autopsy.Ask, f: autopsy.Found) {
+    o.push("<div class=\"note\">")
+    if f.offline {
+        o.push("<h2>Autopsy cannot reach the internet</h2><p>None of the engines could be contacted. Check this computer's connection, then search again.</p>")
+    } else if f.wait > 0 {
+        o.push("<h2>Every engine here is resting</h2><p>They all asked for a pause. The first one is ready in ${wait_text(f.wait)}. A proxy or an API key in the settings file gives you more engines to fall back on: see <a href=\"/connect\">Connect</a>.</p>")
+    } else {
+        o.push("<h2>Nothing found</h2><p>Try fewer or different words")
+        if ask.since.days() > 0 { o.push(", or <a href=\"${e(link(autopsy.Ask { since: .Any, ..ask.clone() }, ask.category, 1))}\">search any time</a>") }
+        o.push(".</p>")
+    }
+    o.push("</div>")
+}
+
+/// `75` seconds is "2 minutes": rounded up, so nobody comes back too early.
+pub fn wait_text(s: u64) -> str {
+    if s < 60 { return if s == 1 { "1 second" } else { "$s seconds" } }
+    let m = (s + 59) / 60
+    if m < 60 { return if m == 1 { "1 minute" } else { "$m minutes" } }
+    let h = (m + 59) / 60
+    if h == 1 { "1 hour" } else { "$h hours" }
+}
+
+priv fn side(mut o: str, ask: autopsy.Ask, f: autopsy.Found, p: Prefs, away: str) {
+    if ask.q.is_empty() { return }
+    o.push("<aside class=\"side\">")
+    if f.card is .Some(c) {
+        o.push("<section class=\"card\">")
+        if p.pictures && !c.image.is_empty() { o.push("<img data-try alt=\"\" src=\"${e(c.image)}\">") }
+        o.push("<h2 dir=\"auto\">${e(c.title)}</h2><p dir=\"auto\">${e(c.text)}</p><p><a href=\"${e(c.url)}\"$away>Read on Wikipedia</a></p></section>")
+    }
+    if !f.suggestions.is_empty() {
+        o.push("<section><h3>Related searches</h3><ul class=\"ideas-list\">")
+        for s in f.suggestions { o.push("<li><a dir=\"auto\" href=\"${e(link(autopsy.Ask { q: s.clone(), page: 1, ..ask.clone() }, ask.category, 1))}\">${e(s)}</a></li>") }
+        o.push("</ul></section>")
+    }
+    if !f.samples.is_empty() {
+        let slowest: u64 = 1
+        for s in f.samples { slowest = std.num.max(slowest, s.ms) }
+        o.push("<section><h3>Engines asked</h3><table class=\"eng\">")
+        for s in f.samples {
+            let width = std.num.max(s.ms * 100 / slowest, 2)
+            let words: str = match s.clot { .Some(why) => why.words(), .None => "${s.hits} in ${tenths(s.ms)} s" }
+            let way: str = if s.route == "direct" { "" } else { "<small>via ${e(s.route)}</small>" }
+            o.push("<tr${if s.clot is .Some(_) { " class=\"stop\" title=\"${e(s.detail)}\"" } else { "" }}><td>${e(s.label)}$way<i style=\"width:$width%\"></i></td><td>$words</td></tr>")
+        }
+        o.push("</table></section>")
+    }
+    o.push("</aside>")
+}
+
+priv fn plain(mut o: str, title: str, p: Prefs) {
+    head(mut o, "$title \u{2013} Autopsy", p)
+    o.push("<body>")
+    bar(mut o, autopsy.Ask { q: "" }, false)
+    o.push("<main id=\"main\" class=\"page\">")
+}
+
+/// The engines, their health and the ways out.
+pub fn engines(p: Prefs, v: autopsy.Vitals, cfg: autopsy.Settings) -> str {
+    let o: str = ""
+    plain(mut o, "Engines", p)
+    o.push("<h1>Engines</h1><p>A search asks a few engines at once. One that refuses is replaced in the same search and rests before it is asked again, a little longer each time.</p>")
+    let share: u64 = if v.searches + v.from_cache == 0 { 0 } else { v.from_cache * 100 / (v.searches + v.from_cache) }
+    o.push("<p>Running for ${wait_text(std.num.max(v.up_s, 1))}. Searches sent to engines: ${v.searches}. Answered from memory: ${v.from_cache} ($share%). Saved answers take up ${v.cached_kb} kB.</p>")
+    o.push("<form class=\"actions\" method=\"post\" action=\"/wake\"><button class=\"act\">Wake resting engines</button></form>")
+    for (c, _, label) in autopsy.CATEGORIES {
+        o.push("<h2>$label</h2><div class=\"scroll\"><table><tr><th>Engine</th><th>Shortcut</th><th>State</th><th>Answers</th><th>Speed</th></tr>")
+        for i in 0..autopsy.DONORS.len() {
+            if autopsy.DONORS[i].category != c { continue }
+            let good: u64 = 0
+            let bad: u64 = 0
+            let ms: u64 = 0
+            let state: (str, str) = ("ok", "Ready")
+            if !autopsy.DONORS[i].key.is_empty() && cfg.limits().key(autopsy.DONORS[i].key).is_empty() {
+                state = ("", "Needs an API key")
+            } else if cfg.off.contains(autopsy.DONORS[i].name) || p.off.contains(autopsy.DONORS[i].name) {
+                state = ("", "Switched off")
+            }
+            for r in cfg.routes() {
+                for k in 0..v.pulses.len() {
+                    if v.pulses[k].key != autopsy.pulse_key(autopsy.DONORS[i].group, r.name) && v.pulses[k].key != autopsy.pulse_key("=${autopsy.DONORS[i].name}", r.name) { continue }
+                    good += v.pulses[k].good
+                    bad += v.pulses[k].bad
+                    ms = std.num.max(ms, v.pulses[k].speed_ms)
+                    if v.pulses[k].resting(v.now) {
+                        let why: str = match v.pulses[k].why { .Some(w) => w.words(), .None => "resting" }
+                        let left = (v.pulses[k].rest_until - v.now) / 1_000_000_000 + 1
+                        let way: str = if cfg.routes().len() > 1 { " (${e(r.name)})" } else { "" }
+                        state = ("stop", "${upper_first(why)}, back in ${wait_text(left)}$way")
+                    }
+                }
+            }
+            let (class, words) = state
+            o.push("<tr><td><a href=\"${autopsy.DONORS[i].home()}\" rel=\"noreferrer\">${e(autopsy.DONORS[i].label)}</a></td><td>!${autopsy.DONORS[i].bang}</td><td class=\"$class\">$words</td><td>${if good + bad == 0 { "\u{2013}" } else { "$good of ${good + bad}" }}</td><td>${if ms == 0 { "\u{2013}" } else { "$ms ms" }}</td></tr>")
+        }
+        o.push("</table></div>")
+    }
+    o.push("<h2>Ways out</h2><p>Requests leave through these routes, first to last. The next one is used when an engine limits the one before it.</p><table><tr><th>Route</th><th>State</th></tr>")
+    for r in cfg.routes() {
+        let state: (str, str) = ("ok", "Ready")
+        for k in 0..v.pulses.len() {
+            if v.pulses[k].key == "route|${r.name}" && v.pulses[k].resting(v.now) { state = ("stop", "Not answering, tried again in ${wait_text((v.pulses[k].rest_until - v.now) / 1_000_000_000 + 1)}") }
+        }
+        let (class, words) = state
+        o.push("<tr><td>${if r.name == "direct" { "Your own connection" } else { e(r.name) }}</td><td class=\"$class\">$words</td></tr>")
+    }
+    o.push("</table></main></body></html>")
+    o
+}
+
+priv fn upper_first(s: str) -> str {
+    if s.is_empty() { return "" }
+    let at = s.floor_char_boundary(1)
+    if at == 0 { return s.clone() }
+    "${std.text.upper(autopsy.net.cut(s, 0, at))}${autopsy.net.cut(s, at, s.len())}"
+}
+
+priv fn copy(mut o: str, text: str) {
+    o.push("<div class=\"copy\"><pre>")
+    esc(mut o, text)
+    o.push("</pre><button type=\"button\">Copy</button></div>")
+}
+
+/// How to use Autopsy from a browser and from AI programs. `here` is the address people see.
+pub fn connect(p: Prefs, here: str, program: str, config: str) -> str {
+    let o: str = ""
+    plain(mut o, "Connect", p)
+    o.push("<h1>Connect</h1><p>Use this server from your browser's address bar and from AI programs. Copy what you need; the addresses below are already yours.</p>")
+    o.push("<h2>Your browser</h2><p>Firefox: right-click the address bar on this page and choose the option to add Autopsy. Chrome, Edge and Brave: open the search engine settings, add one, and use this address.</p>")
+    copy(mut o, "$here/search?q=%s")
+    o.push("<h2>llama.cpp</h2><p>In the web interface of llama-server, open the MCP servers page, add a server of the type Streamable HTTP, and enter this address.</p>")
+    copy(mut o, "$here/mcp")
+    o.push("<p>Or let llama-server start Autopsy itself. Save this as <b>mcp.json</b>:</p>")
+    let quoted = std.bytes.Bytes.new()
+    std.json.push_str(mut quoted, program)
+    copy(mut o, "{\n  \"mcpServers\": {\n    \"autopsy\": {\n      \"command\": ${std.text.from_utf8_lossy(quoted.view_of())},\n      \"args\": [\"mcp\"]\n    }\n  }\n}")
+    copy(mut o, "llama-server -m model.gguf --jinja --mcp-servers-config mcp.json")
+    o.push("<p>The model gets two tools: <b>web_search</b> returns results as JSON, and <b>read_page</b> returns the text of a page.</p>")
+    o.push("<h2>Programs made for SearXNG</h2><p>The JSON has the same shape, so Open WebUI and others work with this address.</p>")
+    copy(mut o, "$here/search?q=<query>&format=json")
+    o.push("<h2>More engines to fall back on</h2><p>The settings file is <b>${e(config)}</b>. It explains every setting. Two of them help most when engines limit you:</p><ul class=\"dots\"><li><b>proxies</b> adds other ways out, such as a VPN app that offers a SOCKS5 port. Autopsy moves an engine there when your own connection is limited.</li><li><b>brave_key</b> and <b>marginalia_key</b> switch on engines with an official API.</li></ul><p>Restart Autopsy after changing the file.</p></main></body></html>")
+    o
+}
+
+pub fn settings(p: Prefs, saved: bool, can_stop: bool) -> str {
+    let o: str = ""
+    plain(mut o, "Settings", p)
+    o.push("<h1>Settings</h1><p>These belong to this browser and are kept in a cookie.</p>")
+    if saved { o.push("<div class=\"note\" role=\"status\" style=\"margin-top:18px\"><p>Settings saved.</p></div>") }
+    o.push("<form method=\"post\" action=\"/settings\"><div class=\"set\"><label for=\"theme\">Colours</label><select id=\"theme\" name=\"theme\">")
+    for (value, label) in [("", "Same as the system"), ("dark", "Dark"), ("light", "Light")] { option(mut o, value, label, p.theme) }
+    o.push("</select><label for=\"safe\">Safe search</label><select id=\"safe\" name=\"safe\">")
+    for (value, label) in [("0", "Off"), ("1", "Moderate"), ("2", "Strict")] { option(mut o, value, label, "${p.safe}") }
+    o.push("</select><label for=\"lang\">Results in</label><select id=\"lang\" name=\"lang\">")
+    languages(mut o, p.lang)
+    o.push("</select></div><div class=\"checks\"><label><input type=\"checkbox\" name=\"new_tab\" value=\"1\"${if p.new_tab { " checked" } else { "" }}> Open results in a new tab</label><label><input type=\"checkbox\" name=\"pictures\" value=\"1\"${if p.pictures { " checked" } else { "" }}> Show pictures</label></div>")
+    o.push("<p>Pictures come straight from the sites that host them, so those sites see your address.</p><h2>Engines to use</h2>")
+    for (c, _, label) in autopsy.CATEGORIES {
+        o.push("<fieldset style=\"border:0;padding:0;margin:0\"><legend style=\"font-weight:600;padding:0\">$label</legend><div class=\"checks\">")
+        for i in 0..autopsy.DONORS.len() {
+            if autopsy.DONORS[i].category != c { continue }
+            o.push("<label><input type=\"checkbox\" name=\"on\" value=\"${e(autopsy.DONORS[i].name)}\"${if p.off.contains(autopsy.DONORS[i].name) { "" } else { " checked" }}> ${e(autopsy.DONORS[i].label)}</label>")
+        }
+        o.push("</div></fieldset>")
+    }
+    o.push("<div class=\"actions\"><button class=\"act\">Save settings</button></div></form>")
+    if can_stop { o.push("<h2>Stop the server</h2><p>Search and AI tools stop working until you start Autopsy again.</p><form class=\"actions\" method=\"post\" action=\"/stop\"><button class=\"act quiet\">Stop Autopsy</button></form>") }
+    o.push("<h2>About</h2><p>Autopsy ${autopsy.VERSION}, written in <a href=\"https://github.com/anomalyco/blood\">Blood</a>. Free software under the AGPL 3.0 or later. The way engines are asked follows <a href=\"https://github.com/searxng/searxng\">SearXNG</a>.</p>")
+    o.push("</main></body></html>")
+    o
+}
+
+/// A page with one message on it.
+pub fn message(p: Prefs, title: str, text: str) -> str {
+    let o: str = ""
+    plain(mut o, title, p)
+    o.push("<h1>${e(title)}</h1><p>${e(text)}</p></main></body></html>")
+    o
+}
+
+/// Tells browsers how to add this server to their search engines.
+pub fn opensearch(here: str) -> str {
+    let h = e(here)
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<OpenSearchDescription xmlns=\"http://a9.com/-/spec/opensearch/1.1/\"><ShortName>Autopsy</ShortName><Description>Your own search engine</Description><InputEncoding>UTF-8</InputEncoding><Image type=\"image/svg+xml\">$h/icon.svg</Image><Url type=\"text/html\" method=\"get\" template=\"$h/search?q={searchTerms}\"/><Url type=\"application/x-suggestions+json\" method=\"get\" template=\"$h/suggest?q={searchTerms}\"/></OpenSearchDescription>"
+}

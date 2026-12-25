@@ -1,0 +1,70 @@
+# Publishes a release by itself.
+#
+# On every push to the main branch it looks at the version in package.blood. If there is no release for
+# that version yet, it makes one. Version 1.0.0 becomes the release "v1.0".
+#
+# The files come from release/VERSION/ when that folder exists. For a later version, raise the number in
+# package.blood and push: without a folder for it, the programs are built here from the source.
+name: Release
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Which version is this?
+        id: version
+        run: |
+          version=$(sed -n 's/^ *version: "\(.*\)"/\1/p' package.blood | head -1)
+          tag="v${version%.0}"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            echo "Release $tag is already there. Nothing to do."
+            echo "new=no" >> "$GITHUB_OUTPUT"
+          else
+            echo "new=yes" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -e "release/$version/Autopsy.exe" ]; then echo "built=yes"; else echo "built=no"; fi >> "$GITHUB_OUTPUT"
+
+      - name: Build from source
+        if: steps.version.outputs.new == 'yes' && steps.version.outputs.built == 'no'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q clang lld llvm squashfs-tools binutils xz-utils
+          sh tools/install_blood.sh
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood pkg fetch
+          blood test
+          sh tools/build_all.sh
+
+      - name: Publish
+        if: steps.version.outputs.new == 'yes'
+        run: |
+          version=${{ steps.version.outputs.version }}
+          tag=${{ steps.version.outputs.tag }}
+          cd "release/$version"
+          notes=NOTES.md
+          [ -e "$notes" ] || echo "See CHANGELOG.md for what is new." > "$notes"
+          sha256sum *.exe *.AppImage > SHA256SUMS.txt
+          film=../../media/autopsy-film.mp4
+          [ -e "$film" ] || film=
+          gh release create "$tag" *.exe *.AppImage SHA256SUMS.txt $film \
+            --title "Autopsy ${tag#v}" --notes-file "$notes" --target "$GITHUB_SHA" --latest

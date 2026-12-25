@@ -1,0 +1,315 @@
+/// Autopsy: a small, private metasearch engine for people and their AI programs.
+namespace autopsy
+
+priv const HELP: str = r#"Autopsy, your own search engine
+
+  autopsy                    start the server and open it in the browser
+  autopsy serve              start the server only
+  autopsy mcp                speak MCP on standard input and output, for AI programs
+  autopsy search WORDS       search from the terminal
+  autopsy doctor             ask every engine once and show which ones answer you
+  autopsy settings           show where the settings file is
+  autopsy licenses           show the licenses of Autopsy and its parts
+
+Options
+  --listen ADDRESS            127.0.0.1 for this computer, 0.0.0.0 for your network
+  --port NUMBER               the port to listen on (8866)
+  --settings FILE             use another settings file
+  --json                      with search: print JSON
+  --version, --help
+"#
+
+/// What the command line asked for.
+pub struct Plan {
+    pub verb: str = ""
+    pub words: Vec<str> = []
+    pub listen: str = ""
+    pub port: u64 = 0
+    pub file: str = ""
+    pub json: bool = false
+    pub wrong: str = ""
+}
+
+pub fn read_args(args: Vec<str>) -> Plan {
+    let p = Plan {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--json" { p.json = true; continue }
+        if a == "--help" || a == "-h" { p.verb = "help"; continue }
+        if a == "--version" || a == "-V" { p.verb = "version"; continue }
+        if a == "--listen" || a == "--port" || a == "--settings" {
+            if i >= args.len() { p.wrong = "$a needs a value"; break }
+            let v = args[i].clone()
+            i += 1
+            match a {
+                "--listen" => { if autopsy.server.listen_addr(v) is .None { p.wrong = "--listen needs an IPv4 address such as 127.0.0.1" } else { p.listen = if v == "localhost" { "127.0.0.1" } else { v } } }
+                "--port" => { let n = number(v) ?? 0; if n == 0 || n > 65535 { p.wrong = "--port needs a number from 1 to 65535" } else { p.port = n } }
+                _ => { p.file = v }
+            }
+            continue
+        }
+        if a.starts_with("--") { p.wrong = "there is no option $a"; break }
+        if p.verb.is_empty() { p.verb = a } else { p.words.push(a) }
+    }
+    p
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    let ready = provide { std.sys.Host } { prepare()? }
+    if ready.exit is .Some(code) { return code }
+    let cfg: view Settings = ready.settings
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.HostLookup.Cached(600_000_000_000),
+        autopsy.net.Wire.Live, Jar.Memory, Heart.Beating(cfg.cache_mb * 1_000_000),
+        std.Unsafe, autopsy.windows.Win, autopsy.windows.Own,
+    } {
+        // Windows starts the app and the command line program from the same code.
+        if autopsy.windows.is_app() { ready.app = true }
+        std.sys.Process.ignore_sigpipe()
+        match ready.plan.verb {
+            "mcp" => autopsy.mcp.serve_stdio(cfg)
+            "search" => search_here(ready.plan, cfg)
+            "doctor" => doctor(cfg)
+            verb => {
+                if ready.app { app(verb != "serve", cfg, ready.about, ready.problems) } else { serve(verb != "serve", cfg, ready.about) }
+            },
+        }
+    }
+}
+
+priv struct Ready {
+    plan: Plan
+    settings: Settings
+    about: autopsy.server.About
+    exit: Option<u8>
+    app: bool = false
+    /// What was wrong with the settings file.
+    problems: Vec<str> = []
+}
+
+priv fn prepare() -> Ready needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    let plan = read_args(std.os.args())
+    let file: str = if plan.file.is_empty() { autopsy.config.default_path() } else { plan.file.clone() }
+    let ready = Ready { plan, settings: Settings {}, about: autopsy.server.About { program: program_path(), config: file.clone() }, exit: .None }
+    if !ready.plan.wrong.is_empty() {
+        std.sys.Stdio.eprintln("autopsy: ${ready.plan.wrong}. Try autopsy --help")
+        ready.exit = .Some(2)
+        return ready
+    }
+    match ready.plan.verb {
+        "help" => { std.sys.Stdio.write_out(HELP)?; ready.exit = .Some(0); return ready }
+        "version" => { std.sys.Stdio.write_out("autopsy $VERSION\n")?; ready.exit = .Some(0); return ready }
+        "licenses" => { std.sys.Stdio.write_out(autopsy.notices.TEXT)?; ready.exit = .Some(0); return ready }
+        "" | "serve" | "mcp" | "search" | "doctor" | "settings" => ()
+        _ => {
+            std.sys.Stdio.eprintln("autopsy: there is no command ${ready.plan.verb}. Try autopsy --help")
+            ready.exit = .Some(2)
+            return ready
+        },
+    }
+    let loaded = autopsy.config.load(file, true)
+    for problem in loaded.problems { std.sys.Stdio.eprintln("settings: $problem") }
+    ready.problems = loaded.problems.clone()
+    if ready.plan.verb == "settings" {
+        std.sys.Stdio.write_out("$file\n")?
+        ready.exit = .Some(0)
+        return ready
+    }
+    ready.settings = loaded.settings
+    if !ready.plan.listen.is_empty() { ready.settings.listen = ready.plan.listen.clone() }
+    if ready.plan.port > 0 { ready.settings.port = ready.plan.port.to_u16() }
+    ready
+}
+
+/// The file people start. An AppImage runs from a temporary folder, so its own name matters.
+priv fn program_path() -> str needs { std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var("APPIMAGE") is .Some(p) && !p.is_empty() { return p }
+    std.sys.Process.self_path() ?? "autopsy"
+}
+
+priv fn local_url(cfg: Settings) -> str {
+    let host: str = if cfg.listen == "0.0.0.0" { "127.0.0.1" } else { cfg.listen.clone() }
+    "http://$host:${cfg.port}"
+}
+
+/// Whether another Autopsy already answers at our address.
+priv fn already_running(cfg: Settings) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let host: str = if cfg.listen == "0.0.0.0" { "127.0.0.1" } else { cfg.listen.clone() }
+    let addr = std.sys.SocketAddr.parse_ip(host, cfg.port) catch { _ => return false }
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 1, nsec: 0 })) catch { _ => return false }
+    let sock = http.Socket.from_fd(move fd) catch { _ => return false }
+    let until = http.read_deadline(std.sys.Clock.now(), 1500)
+    let rx = std.bytes.Bytes.new()
+    let sent: Option<()> = try sock.write_all(std.bytes.of_str("GET /icon.svg HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"), until)
+    if sent is .Some(_) { while rx.len() < 4000 { if (sock.read(mut rx, 4096, until) ?? 0) == 0 { break } } }
+    sock.close_before(0)
+    std.text.from_utf8_lossy(rx.view_of()).contains("#d3122f")
+}
+
+priv fn open_browser(url: str) needs { std.sys.Process, autopsy.windows.Win } {
+    if std.os.target_os() == 2u8 {
+        autopsy.windows.open(url)
+        return
+    }
+    let cmd = std.sys.command(if std.os.target() is .MacOs { "open" } else { "sh" })
+    if std.os.target() is .MacOs { cmd.args = [url.clone()] } else { cmd.args = ["-c", "xdg-open \"$$1\" >/dev/null 2>&1 &", "sh", url.clone()] }
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let _ = try std.sys.Process.run_status(cmd)
+}
+
+priv fn serve(browser: bool, cfg: Settings, about: autopsy.server.About) -> u8
+    needs { autopsy.net.Wire, Jar, Heart, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, autopsy.windows.Win }
+{
+    let url = local_url(cfg)
+    let bound = try autopsy.server.bind(cfg)
+    match move bound {
+        .Err(err) => {
+            if already_running(cfg) {
+                std.sys.Stdio.eprintln("Autopsy is already running at $url")
+                if browser { open_browser(url) }
+                return 0
+            }
+            std.sys.Stdio.eprintln("autopsy: cannot listen on ${cfg.listen}:${cfg.port} (${err.kind}). Choose another port with --port or in ${about.config}")
+            1
+        },
+        .Ok(pair) => {
+            let (srv, handle) = move pair
+            std.sys.Stdio.eprintln("Autopsy $VERSION is running\n  Search    $url\n  AI (MCP)  $url/mcp\n  Settings  ${about.config}\nPress Ctrl+C to stop.")
+            if cfg.listen == "0.0.0.0" { std.sys.Stdio.eprintln("Every device on your network can use it.") }
+            if browser { open_browser(url) }
+            let ended = try autopsy.server.run(move srv, handle, cfg, about, true)
+            handle.release()
+            if ended is .Err(err) {
+                std.sys.Stdio.eprintln("autopsy: the server stopped: $err")
+                return 1
+            }
+            0
+        },
+    }
+}
+
+/// The Windows app: the server with a window, a taskbar button and an icon by the clock.
+priv fn app(browser: bool, cfg: Settings, about: autopsy.server.About, problems: Vec<str>) -> u8
+    needs { autopsy.net.Wire, Jar, Heart, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Env, std.sys.Fs, std.tasks.Tasks, autopsy.windows.Win, autopsy.windows.Own }
+{
+    let face = autopsy.windows.Face { url: local_url(cfg), config: about.config.clone(), shared: cfg.listen == "0.0.0.0" }
+    let bound = try autopsy.server.bind(cfg)
+    match move bound {
+        .Err(err) => {
+            if already_running(cfg) {
+                autopsy.windows.wake_other()
+                if browser { autopsy.windows.open(face.url) }
+                return 0
+            }
+            autopsy.windows.complain("Autopsy cannot listen on ${cfg.listen}:${cfg.port} (${err.kind}).\n\nAnother program may be using that port. Choose another one in the settings file:\n${about.config}")
+            1
+        },
+        .Ok(pair) => {
+            let (srv, handle) = move pair
+            let first = autopsy.config.first_window(autopsy.config.default_path())
+            let window = std.sync.Atomic.new(0u64)
+            let ended = scope {
+                // Windows sends clicks to the thread that made the window, so it gets one of its own.
+                let clicks = fork {
+                    let shell = autopsy.windows.shell(face, first)
+                    window.store(std.num.max(shell.window, 1), .Release)
+                    if shell.window == 0 { autopsy.windows.complain("Autopsy could not open its window.") }
+                    if browser { autopsy.windows.open(face.url) }
+                    if !problems.is_empty() { autopsy.windows.complain("Autopsy skipped some lines of the settings file:\n\n${std.text.join(problems, "\n")}\n\n${about.config}", shell.window) }
+                    if shell.window != 0 { shell.run(face) }
+                    shell.close()
+                    handle.shutdown()
+                }
+                let ended = try autopsy.server.run(move srv, handle, cfg, about, false)
+                // The Stop button on the settings page also closes the app.
+                while window.load(.Acquire) == 0 { std.sys.Clock.sleep(std.time.millis(5)) }
+                autopsy.windows.ended(window.load(.Acquire))
+                clicks.join_ok()
+                ended
+            }
+            handle.release()
+            if ended is .Err(err) {
+                autopsy.windows.complain("The server stopped: $err")
+                return 1
+            }
+            0
+        },
+    }
+}
+
+priv fn search_here(plan: Plan, cfg: Settings) -> u8
+    needs { autopsy.net.Wire, Jar, Heart, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio }
+{
+    let ask = autopsy.server.read_ask("q=${form(std.text.join(plan.words, " "))}", autopsy.web.Prefs {})
+    if ask.q.is_empty() {
+        std.sys.Stdio.eprintln("autopsy: what should I search for? Example: autopsy search blood types")
+        return 2
+    }
+    let f = search(ask, cfg)
+    let out: str = ""
+    if plan.json {
+        out = "${found_json(ask, f)}\n"
+    } else {
+        let sum = sum_text(ask.q)
+        if !sum.is_empty() { out.push("= $sum\n\n") }
+        for i in 0..std.num.min(f.results.len(), 10) {
+            out.push("${i + 1}. ${f.results[i].hit.title}\n   ${f.results[i].hit.url}\n")
+            if !f.results[i].hit.text.is_empty() { out.push("   ${clip(f.results[i].hit.text, 200)}\n") }
+            out.push("\n")
+        }
+        if f.results.is_empty() { out.push("${autopsy.mcp.empty_note(f)}\n") }
+        for s in f.samples { if s.clot is .Some(why) { out.push("(${s.label}: ${why.words()}, ${s.detail})\n") } }
+    }
+    std.sys.Stdio.write_out(out) ?? ()
+    if f.results.is_empty() { 1 } else { 0 }
+}
+
+/// Asks each engine once from this connection. The surest way to see what works where you are.
+priv fn doctor(cfg: Settings) -> u8 needs { autopsy.net.Wire, Jar, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio } {
+    let routes = cfg.routes()
+    let rows: Vec<(u64, u64)> = []
+    for r in 0..routes.len() { for i in 0..DONORS.len() { rows.push((i, r)) } }
+    std.sys.Stdio.write_out("Asking ${DONORS.len()} engines. This takes a moment.\n\n") ?? ()
+    let limits = cfg.limits()
+    limits.timeout_ms = std.num.max(limits.timeout_ms, 8000)
+    let good: u64 = 0
+    let asked: u64 = 0
+    // Four at a time, so two rows of one company never run together for long.
+    let at: u64 = 0
+    while at < rows.len() {
+        let batch: Vec<(u64, u64)> = rows.slice(at, std.num.min(at + 4, rows.len()))
+        at += 4
+        let lines = std.tasks.par_map(batch, { pair => checkup(pair.0, routes[pair.1], limits) })
+        for (state, line) in lines {
+            if state < 2 { asked += 1 }
+            if state == 0 { good += 1 }
+            std.sys.Stdio.write_out(line) ?? ()
+        }
+    }
+    std.sys.Stdio.write_out("\n$good of $asked engines answered. Autopsy uses the ones that work and rests the others.\n") ?? ()
+    if good == 0 { 1 } else { 0 }
+}
+
+/// State 0 answered, 1 did not, 2 was not asked.
+priv fn checkup(row: u64, route: autopsy.net.Route, limits: Limits) -> (u64, str) needs { autopsy.net.Wire, Jar, std.sys.Clock } {
+    let name = pad("${DONORS[row].label} (${DONORS[row].category.label()})", 32)
+    let way: str = if route.name == "direct" { "" } else { " via ${route.name}" }
+    if !DONORS[row].key.is_empty() && limits.key(DONORS[row].key).is_empty() { return (2, "  -   $name needs an API key$way\n") }
+    let q: str = match DONORS[row].category { .Map => "cairo", .Music => "daft punk", .It => "json", _ => "blood" }
+    let from = std.sys.Clock.now()
+    let got = try draw(row, Ask { q, category: DONORS[row].category }, route, limits)
+    let ms = (std.sys.Clock.now() - from) / 1_000_000
+    match got {
+        .Ok(d) => if d.hits.is_empty() { (1, "  ??  $name answered, but without results ($ms ms)$way\n") } else { (0, "  ok  $name ${d.hits.len()} results in $ms ms$way\n") }
+        .Err(f) => (1, "  no  $name ${f.why.words()}: ${f.detail}$way\n")
+    }
+}
+
+priv fn pad(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}

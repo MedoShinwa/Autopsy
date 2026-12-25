@@ -1,0 +1,794 @@
+/// Asks one engine one question and reads its answer.
+///
+/// Every engine gets the same treatment: one honest request, no CAPTCHA solving. When an engine
+/// says no, the caller rests it and asks another one.
+namespace autopsy
+
+/// Small notes an engine needs between requests, such as Google's token or Yahoo's cookie.
+pub shareable service Jar {
+    fn take(key: str) -> Option<str>
+    fn put(key: str, value: str, seconds: u64)
+    fn forget(key: str)
+}
+
+priv struct Note { key: str, value: str, until: u64 }
+
+pub layer Jar.Memory: Jar needs { std.sys.Clock } {
+    let notes: std.sync.Shared<std.sync.Mutex<Vec<Note>>> = std.sync.Shared.new_mutex<Vec<Note>>([])
+
+    fn take(key: str) -> Option<str> {
+        let now = std.sys.Clock.now()
+        std.sync.Shared.with_mutex(notes, { ns =>
+            let got: Option<str> = .None
+            for n in ns { if n.key == key && n.until > now { got = .Some(n.value.clone()) } }
+            got
+        })
+    }
+    fn put(key: str, value: str, seconds: u64) {
+        let now = std.sys.Clock.now()
+        std.sync.Shared.with_mutex(notes, { mut ns =>
+            ns.retain { n => n.key != key && n.until > now }
+            if ns.len() >= 200 {
+                // Suggestions are the cheapest thing to forget.
+                let at = ns.find_index({ n => n.key.starts_with("suggest|") }) ?? 0
+                let _ = try ns.remove(at)
+            }
+            ns.push(Note { key: key.clone(), value: value.clone(), until: now + seconds * 1_000_000_000 })
+        })
+    }
+    fn forget(key: str) { std.sync.Shared.with_mutex(notes, { mut ns => ns.retain { n => n.key != key } }) }
+}
+
+pub const BROWSER: str = "Mozilla/5.0 (X11; Linux x86_64; rv:161.0) Gecko/20100101 Firefox/161.0"
+pub const HONEST: str = "Autopsy/1.0 (self-hosted metasearch; personal use)"
+
+/// What an engine call may take, and the keys the owner set.
+pub struct Limits {
+    pub timeout_ms: u64 = 4500
+    pub keys: Vec<(str, str)> = []
+}
+
+pub fn Limits.key(l: Limits, name: str) -> str {
+    for (k, v) in l.keys { if k == name { return v.clone() } }
+    ""
+}
+
+priv fn failed(why: Clot, detail: str) -> Failed { Failed { why, detail: detail.clone() } }
+
+priv fn page_headers(ask: Ask) -> str {
+    let l = ask.lang2()
+    let accept = if l == "en" { "en-US,en;q=0.9" } else { "$l,en;q=0.5" }
+    "User-Agent: $BROWSER\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nAccept-Language: $accept\r\n"
+}
+
+priv fn api_headers() -> str { "User-Agent: $HONEST\r\nAccept: application/json, */*;q=0.5\r\n" }
+
+priv fn from_net(e: autopsy.net.NetError) -> Failed {
+    let why: Clot = match e.fault { .Timeout => .Timeout, .Proxy => .Route, .Refused => .Denied, .TooLarge => .Changed, _ => .Network }
+    Failed { why, detail: e.detail.clone() }
+}
+
+/// Turns a refusal into its reason. Answers of 200 to 399 pass.
+pub fn judge(a: autopsy.net.Answer) fails { Failed } {
+    if a.status < 400 { return }
+    let after = number(a.header("Retry-After")) ?? 0
+    let head = std.text.ascii_lower_str(std.text.from_utf8_lossy(a.body.view_of()[0..std.num.min(a.body.len(), 6000)]))
+    let robot = head.contains("captcha") || head.contains("unusual traffic") || head.contains("are you a robot")
+    match a.status {
+        429 => fail failed(.Limited(after), "HTTP 429")
+        401 | 402 | 403 | 451 => {
+            if robot { fail failed(.Captcha, "HTTP ${a.status}") }
+            // GitHub and others report an empty allowance this way.
+            if a.header("X-RateLimit-Remaining") == "0" || head.contains("rate limit") { fail failed(.Limited(after), "HTTP ${a.status}") }
+            fail failed(.Denied, "HTTP ${a.status}")
+        },
+        503 => fail failed(if robot { .Captcha } else if after > 0 { .Limited(after) } else { .Network }, "HTTP 503")
+        _ => fail failed(if a.status >= 500 { .Network } else if robot { .Captcha } else { .Changed }, "HTTP ${a.status}")
+    }
+}
+
+priv fn send(call: autopsy.net.Call, route: autopsy.net.Route) -> autopsy.net.Answer
+    needs { autopsy.net.Wire } fails { Failed }
+{
+    let a = autopsy.net.Wire.send(call, route) catch { e => fail from_net(e) }
+    judge(a)?
+    a
+}
+
+/// Follows up to three redirects on `https`. A redirect to a CAPTCHA page is a refusal.
+priv fn send_follow(move call: autopsy.net.Call, route: autopsy.net.Route) -> autopsy.net.Answer
+    needs { autopsy.net.Wire } fails { Failed }
+{
+    for _ in 0..4u64 {
+        let a = send(call, route)?
+        if a.status < 300 || a.status == 304 { return a }
+        let next = join_url(call.url, a.header("Location"))
+        let low = std.text.ascii_lower_str(next)
+        if low.contains("captcha") || low.contains("/sorry/") || low.contains("challenge") { fail failed(.Captcha, "sent to a check page") }
+        if !next.starts_with("https://") { fail failed(.Changed, "HTTP ${a.status}") }
+        call = autopsy.net.Call { url: next, headers: call.headers.clone(), timeout_ms: call.timeout_ms, max_bytes: call.max_bytes }
+    }
+    fail failed(.Changed, "too many redirects")
+}
+
+/// `to` as seen from the page `base`.
+pub fn join_url(base: str, to: str) -> str {
+    if to.is_empty() || to.starts_with("https://") || to.starts_with("http://") { return to.clone() }
+    let mark = (base.find("://") ?? { return "" }) + 3
+    if to.starts_with("//") { return "${autopsy.net.cut(base, 0, mark - 2)}$to" }
+    let slash = base.find_from("/", mark) ?? base.len()
+    let origin = autopsy.net.cut(base, 0, slash)
+    if to.starts_with("/") { return "$origin$to" }
+    let end = base.find("?") ?? base.len()
+    let path = if slash < end { autopsy.net.cut(base, slash, end) } else { "/" }
+    let last: u64 = 0
+    let bs: [u8] = path
+    for i in 0..bs.len() { if bs[i] == '/' { last = i } }
+    if to.starts_with("?") { return "$origin$path$to" }
+    "$origin${autopsy.net.cut(path, 0, last + 1)}$to"
+}
+
+priv fn parse_json(a: autopsy.net.Answer) -> std.json.Value fails { Failed } {
+    std.json.Value.parse_bytes(a.body) catch { _ => fail failed(.Changed, "not JSON") }
+}
+
+/// Row `row`'s address for `ask`, with every blank filled in.
+pub fn address(row: u64, ask: Ask) -> str {
+    let size = DONORS[row].size
+    let since: str = match ask.since {
+        .Any => ""
+        .Day => DONORS[row].since[0].clone()
+        .Week => DONORS[row].since[1].clone()
+        .Month => DONORS[row].since[2].clone()
+        .Year => DONORS[row].since[3].clone()
+    }
+    DONORS[row].url
+        .replace("{page}", "${ask.page}")
+        .replace("{page0}", "${ask.page - 1}")
+        .replace("{off}", "${(ask.page - 1) * size}")
+        .replace("{lang}", if ask.lang == "all" { "all" } else { ask.lang2() })
+        .replace("{safe}", DONORS[row].safe[std.num.min(ask.safe, 2)])
+        .replace("{since}", since)
+        .replace("{q}", form(ask.q))
+}
+
+priv fn since_code(row: u64, ask: Ask) -> str {
+    match ask.since {
+        .Any => ""
+        .Day => DONORS[row].since[0].clone()
+        .Week => DONORS[row].since[1].clone()
+        .Month => DONORS[row].since[2].clone()
+        .Year => DONORS[row].since[3].clone()
+    }
+}
+
+/// Asks row `row`. An empty answer is not a failure here.
+pub fn draw(row: u64, ask: Ask, route: autopsy.net.Route, limits: Limits) -> Drawn
+    needs { autopsy.net.Wire, Jar, std.sys.Clock } fails { Failed }
+{
+    match DONORS[row].kind {
+        .Json => draw_json(row, ask, route, limits)?
+        .Google => draw_google(row, ask, route, limits)?
+        .DuckDuckGo => draw_duckduckgo(row, ask, route, limits)?
+        .Bing => {
+            let l = ask.lang2()
+            let cc = std.text.ascii_lower_str(ask.country())
+            let lang = if ask.lang == "all" { "" } else if cc.is_empty() || cc == "us" { "&setlang=$l" } else { "&setlang=$l&cc=$cc" }
+            let safe: str = match ask.safe { 0 => "off", 1 => "moderate", _ => "strict" }
+            let a = html_page("https://www.bing.com/search?q=${form(ask.q)}&adlt=$safe$lang", ask, "", route, limits)?
+            read_bing(move a.body)?
+        },
+        .BingImages => {
+            let code = since_code(row, ask)
+            let age = if code.is_empty() { "" } else { "&qft=filterui%3Aage-lt$code" }
+            let a = html_page("https://www.bing.com/images/async?q=${form(ask.q)}&mmasync=1&first=${(ask.page - 1) * 35 + 1}&count=35$age", ask, "", route, limits)?
+            read_bing_images(move a.body)
+        },
+        .BingNews => {
+            let code = since_code(row, ask)
+            let age = if code.is_empty() { "" } else { "&qft=interval%3D%22$code%22" }
+            let page0 = ask.page - 1
+            let a = html_page("https://www.bing.com/news/infinitescrollajax?q=${form(ask.q)}&InfiniteScroll=1&first=${page0 * 10 + 1}&SFX=$page0&form=PTFTNR$age", ask, "", route, limits)?
+            read_bing_news(move a.body)
+        },
+        .Yahoo => draw_yahoo(row, ask, route, limits)?
+        .Gmx => draw_gmx(row, ask, route, limits)?
+        .PrivacyWall => {
+            let code = since_code(row, ask)
+            let time = if code.is_empty() { "" } else { "&time=$code" }
+            let cc = ask.country()
+            let place = if cc.is_empty() { "" } else { "&cc=$cc" }
+            let a = html_page("https://www.privacywall.org/search/secure/?q=${form(ask.q)}&safesearch=${if ask.safe == 0 { "off" } else { "on" }}$place$time", ask, "Referer: https://www.privacywall.org/\r\n", route, limits)?
+            read_privacywall(move a.body)
+        },
+        .Rockit => {
+            let a = html_page(address(row, ask), ask, "", route, limits)?
+            read_rockit(move a.body)
+        },
+        .RockitImages => {
+            let a = html_page(address(row, ask), ask, "", route, limits)?
+            read_rockit_images(move a.body)
+        },
+        .Keenable => {
+            let body = std.json.encode(KeenableAsk { query: ask.q.clone(), mode: "pro" })
+            let a = send(autopsy.net.Call {
+                url: "https://api.keenable.ai/v1/search/public", post: true, body, timeout_ms: limits.timeout_ms,
+                headers: "${api_headers()}Content-Type: application/json\r\nX-Keenable-Title: $HONEST\r\n",
+            }, route)?
+            Drawn { hits: read_hits(parse_json(a)?, row) }
+        },
+        .Mwmbl => {
+            let a = send(autopsy.net.Call { url: "https://api.mwmbl.org/api/v1/search/?s=${form(ask.q)}", headers: api_headers(), timeout_ms: limits.timeout_ms }, route)?
+            read_mwmbl(parse_json(a)?)
+        },
+        .Wikipedia => {
+            let l = ask.lang2()
+            let a = send(autopsy.net.Call {
+                url: "https://$l.wikipedia.org/w/api.php?action=query&format=json&formatversion=2&generator=search&gsrlimit=5&gsroffset=${(ask.page - 1) * 5}&gsrsearch=${form(ask.q)}&prop=extracts%7Cpageimages%7Cinfo%7Cdescription&inprop=url&exintro=1&explaintext=1&exsentences=3&exlimit=5&piprop=thumbnail&pithumbsize=240",
+                headers: api_headers(), timeout_ms: limits.timeout_ms,
+            }, route)?
+            read_wikipedia(parse_json(a)?, ask)
+        },
+        .Commons => {
+            let a = send(autopsy.net.Call {
+                url: "https://commons.wikimedia.org/w/api.php?action=query&format=json&formatversion=2&generator=search&gsrnamespace=6&gsrlimit=20&gsroffset=${(ask.page - 1) * 20}&gsrsearch=${form("filetype:bitmap|drawing ${ask.q}")}&prop=imageinfo&iiprop=url%7Csize&iiurlheight=180",
+                headers: api_headers(), timeout_ms: limits.timeout_ms,
+            }, route)?
+            read_commons(parse_json(a)?)
+        },
+        .YouTube => {
+            let code = since_code(row, ask)
+            let time = if code.is_empty() { "" } else { "&sp=EgII$code%253D%253D" }
+            let a = html_page("https://www.youtube.com/results?search_query=${form(ask.q)}$time", ask, "Cookie: CONSENT=YES+; SOCS=CAI\r\n", route, limits)?
+            read_youtube(std.text.from_utf8_lossy(a.body))?
+        },
+        .Arxiv => {
+            let a = send_follow(autopsy.net.Call {
+                url: "https://export.arxiv.org/api/query?search_query=${form("all:${ask.q}")}&start=${(ask.page - 1) * 10}&max_results=10",
+                headers: api_headers(), timeout_ms: limits.timeout_ms,
+            }, route)?
+            read_arxiv(move a.body)
+        },
+        .Bandcamp => {
+            let a = html_page("https://bandcamp.com/search?q=${form(ask.q)}&page=${ask.page}", ask, "", route, limits)?
+            read_bandcamp(move a.body)
+        },
+    }
+}
+
+@derive(std.Json)
+priv struct KeenableAsk { query: str, mode: str }
+
+priv fn html_page(url: str, ask: Ask, extra: str, route: autopsy.net.Route, limits: Limits) -> autopsy.net.Answer
+    needs { autopsy.net.Wire } fails { Failed }
+{
+    send_follow(autopsy.net.Call { url: url.clone(), headers: "${page_headers(ask)}$extra", timeout_ms: limits.timeout_ms }, route)?
+}
+
+priv fn draw_json(row: u64, ask: Ask, route: autopsy.net.Route, limits: Limits) -> Drawn
+    needs { autopsy.net.Wire } fails { Failed }
+{
+    let headers = api_headers()
+    if DONORS[row].group == "yep" { headers.push("Referer: https://yep.com/\r\nOrigin: https://yep.com\r\nx-csrf-protection: 1\r\n") }
+    if !DONORS[row].key.is_empty() {
+        let key = limits.key(DONORS[row].key)
+        if key.is_empty() { fail failed(.Denied, "no API key") }
+        headers.push("${DONORS[row].key_header}: $key\r\n")
+    }
+    let a = send_follow(autopsy.net.Call { url: address(row, ask), headers, timeout_ms: limits.timeout_ms }, route)?
+    Drawn { hits: read_hits(parse_json(a)?, row) }
+}
+
+// Google, through its public Custom Search element.
+
+priv const CSE: str = "partner-pub-8993703457585266%3A4862972284"
+
+priv fn draw_google(row: u64, ask: Ask, route: autopsy.net.Route, limits: Limits) -> Drawn
+    needs { autopsy.net.Wire, Jar, std.sys.Clock } fails { Failed }
+{
+    let slot = "google|${route.name}"
+    let agent = "User-Agent: $BROWSER\r\nAccept: */*\r\n"
+    let token: str = match Jar.take(slot) {
+        .Some(t) => t
+        .None => {
+            let a = send(autopsy.net.Call { url: "https://www.google.com/cse/cse.js?cx=$CSE", headers: agent.clone(), timeout_ms: limits.timeout_ms }, route)?
+            let made = google_token(std.text.from_utf8_lossy(a.body))?
+            Jar.put(slot, made, 3000)
+            made
+        },
+    }
+    let l = ask.lang2()
+    let safe: str = match ask.safe { 0 => "off", 1 => "medium", _ => "high" }
+    let url = "https://cse.google.com/cse/element/v1?rsz=filtered_cse&num=20&hl=$l&cx=$CSE&q=${form(ask.q)}&safe=$safe&callback=_&rurl=$token"
+    if DONORS[row].category is .Images { url.push("&searchtype=image") }
+    if ask.page > 1 { url.push("&start=${(ask.page - 1) * 20}") }
+    let cc = ask.country()
+    if !cc.is_empty() { url.push("&gl=$cc") }
+    if ask.since.days() > 0 {
+        let today = std.sys.Clock.wall().ns / 86_400_000_000_000
+        let from = std.time.format_date(std.time.civil_from_days(today - ask.since.days().to_i64())).replace("-", "")
+        let to = std.time.format_date(std.time.civil_from_days(today)).replace("-", "")
+        url.push("&sort=date%3Ar%3A$from%3A$to")
+    }
+    let a = send(autopsy.net.Call { url, headers: "${agent}Referer: https://cse.google.com/\r\n", timeout_ms: limits.timeout_ms }, route) catch {
+        e => {
+            // A stale token answers 403 as well, so the next try starts fresh.
+            Jar.forget(slot)
+            fail e
+        }
+    }
+    read_google(std.text.from_utf8_lossy(a.body), DONORS[row].category is .Images) catch {
+        e => {
+            if !(e.why is .Limited(_)) { Jar.forget(slot) }
+            fail e
+        }
+    }
+}
+
+/// The query-string part Google's own script would send: token, library version and experiments.
+pub fn google_token(js: str) -> str fails { Failed } {
+    let bs: [u8] = js
+    let from = bs.len()
+    let k: u64 = 0
+    while k < bs.len() {
+        let hit = std.bytes.find(bs, k, bs.len(), b"({")
+        if hit >= bs.len() { break }
+        from = hit
+        k = hit + 1
+    }
+    let to = bs.len()
+    k = from
+    while k < bs.len() {
+        let hit = std.bytes.find(bs, k, bs.len(), b"});")
+        if hit >= bs.len() { break }
+        to = hit
+        k = hit + 1
+    }
+    if from >= to || to >= bs.len() { fail failed(.Changed, "no token") }
+    let v = std.json.Value.parse_bytes(bs[from + 1..to + 1]) catch { _ => fail failed(.Changed, "no token") }
+    let tok = read(v, "cse_token")
+    if tok.is_empty() { fail failed(.Changed, "no token") }
+    let out = "&cse_tok=${form(tok)}&cselibv=${form(read(v, "cselibVersion"))}"
+    let exp = read(v, "exp").replace(", ", ",")
+    if !exp.is_empty() { out.push("&exp=${form(exp)}") }
+    out
+}
+
+pub fn read_google(js: str, images: bool) -> Drawn fails { Failed } {
+    let a = js.find("{") ?? { fail failed(.Changed, "no answer") }
+    let bs: [u8] = js
+    let b = bs.len()
+    while b > a && bs[b - 1] != '}' { b -= 1 }
+    let v = std.json.Value.parse_bytes(bs[a..b]) catch { _ => fail failed(.Changed, "not JSON") }
+    if dig(v, "error") is .Some(err) {
+        let code = read(err, "code")
+        if code == "429" { fail failed(.Limited(0), "HTTP 429") }
+        fail failed(if code == "403" { .Denied } else { .Changed }, clip(read(err, "message"), 80))
+    }
+    let hits: Vec<Hit> = []
+    if dig(v, "results") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(item) = list.at_view(i) else { continue }
+            let title = autopsy.dom.strip(read(item, "titleNoFormatting"))
+            let text = clip(autopsy.dom.strip(read(item, "contentNoFormatting")), 500)
+            let full = read(item, "unescapedUrl")
+            let url = if images { read(item, "originalContextUrl") } else { full.clone() }
+            if !is_web_url(url) { continue }
+            if images {
+                hits.push(Hit { url, title, text, thumb: web_or_nothing(read(item, "tbUrl")), image: web_or_nothing(full), note: read(item, "{width}\u{d7}{height}") })
+            } else {
+                hits.push(Hit { url, title, text, thumb: web_or_nothing(read(item, "richSnippet/cseThumbnail/src")) })
+            }
+        }
+    }
+    Drawn { hits }
+}
+
+// DuckDuckGo's page for browsers without JavaScript.
+
+priv fn draw_duckduckgo(row: u64, ask: Ask, route: autopsy.net.Route, limits: Limits) -> Drawn
+    needs { autopsy.net.Wire } fails { Failed }
+{
+    if ask.q.len() >= 500 { fail failed(.Changed, "query too long") }
+    let cc = std.text.ascii_lower_str(ask.country())
+    let l = ask.lang2()
+    let place = if cc.is_empty() { "wt-wt" } else { "$cc-$l" }
+    let time = since_code(row, ask)
+    let body = "q=${form(ask.q)}&b=&kl=$place"
+    if !time.is_empty() { body.push("&df=$time") }
+    let headers = "${page_headers(ask)}Content-Type: application/x-www-form-urlencoded\r\nReferer: https://html.duckduckgo.com/html/\r\nSec-Fetch-Dest: document\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-User: ?1\r\n"
+    let a = send(autopsy.net.Call { url: "https://html.duckduckgo.com/html/", post: true, body, headers, timeout_ms: limits.timeout_ms }, route)?
+    if a.status >= 300 { return Drawn {} }
+    let status = a.status
+    let out = read_duckduckgo(move a.body)?
+    // 202 is how DuckDuckGo answers clients it doubts, with or without a puzzle.
+    if status == 202 && out.hits.is_empty() { fail failed(.Captcha, "HTTP 202") }
+    out
+}
+
+pub fn read_duckduckgo(move body: Vec<u8>) -> Drawn fails { Failed } {
+    let d = autopsy.dom.parse(move body)
+    for i in 0..d.len() {
+        if d.is_tag(i, "form") && (d.attr(i, "id") ?? "") == "challenge-form" { fail failed(.Captcha, "puzzle") }
+    }
+    let hits: Vec<Hit> = []
+    for r in d.all(0, "div", "web-result") {
+        if d.has_class(r, "result--ad") { continue }
+        let .Some(a) = d.first(r, "a", "result__a") else { continue }
+        let url = d.attr(a, "href") ?? ""
+        if url.contains("uddg=") {
+            let raw = between("$url&", "uddg=", "&")
+            url = ""
+            std.enc.push_percent_decode_form_lossy(mut url, raw)
+        }
+        if url.contains("duckduckgo.com/y.js") || !is_web_url(url) { continue }
+        let text: str = match d.first(r, "", "result__snippet") { .Some(s) => d.text(s), .None => "" }
+        hits.push(Hit { url, title: d.text(a), text: clip(text, 500) })
+    }
+    Drawn { hits }
+}
+
+// Bing.
+
+/// Bing wraps links as `/ck/a?...&u=a1<base64url>`.
+pub fn bing_link(href: str) -> str {
+    if !href.contains("bing.com/ck/a") { return href.clone() }
+    let u = between("$href&", "&u=", "&")
+    if !u.starts_with("a1") { return href.clone() }
+    let bytes = std.enc.base64_decode_vec_with(autopsy.net.cut(u, 2, u.len()), .UrlNoPad, .Lenient) catch { _ => return href.clone() }
+    std.text.from_utf8_lossy(bytes)
+}
+
+pub fn read_bing(move body: Vec<u8>) -> Drawn fails { Failed } {
+    let d = autopsy.dom.parse(move body)
+    let hits: Vec<Hit> = []
+    for r in d.all(0, "li", "b_algo") {
+        let .Some(h) = d.first(r, "h2", "") else { continue }
+        let .Some(a) = d.first(h, "a", "") else { continue }
+        let url = bing_link(d.attr(a, "href") ?? "")
+        let title = d.text(a)
+        if !is_web_url(url) || title.is_empty() { continue }
+        let text: str = match d.first(r, "p", "") { .Some(p) => d.text(p), .None => "" }
+        hits.push(Hit { url, title, text: clip(text, 500) })
+    }
+    if hits.is_empty() {
+        for i in 0..d.len() {
+            if d.class_has(i, "captcha") || (d.attr(i, "id") ?? "") == "b_captcha" { fail failed(.Captcha, "puzzle") }
+        }
+    }
+    Drawn { hits }
+}
+
+pub fn read_bing_images(move body: Vec<u8>) -> Drawn {
+    let d = autopsy.dom.parse(move body)
+    let hits: Vec<Hit> = []
+    for a in d.all(0, "a", "iusc") {
+        let meta = d.attr(a, "m") ?? ""
+        let v = std.json.Value.parse(meta) catch { _ => continue }
+        let url = read(v, "purl")
+        let image = web_or_nothing(read(v, "murl"))
+        if !is_web_url(url) || image.is_empty() { continue }
+        hits.push(Hit { url, image, title: autopsy.dom.strip(read(v, "t;desc")), text: clip(autopsy.dom.strip(read(v, "desc")), 300), thumb: web_or_nothing(read(v, "turl")) })
+    }
+    Drawn { hits }
+}
+
+pub fn read_bing_news(move body: Vec<u8>) -> Drawn {
+    let d = autopsy.dom.parse(move body)
+    let hits: Vec<Hit> = []
+    let at: u64 = 1
+    while at < d.len() {
+        if !(d.is_tag(at, "div") && d.class_has(at, "newsitem")) { at += 1; continue }
+        let end = d.end(at)
+        if d.first(at, "a", "title") is .Some(a) {
+            let url = bing_link(d.attr(a, "href") ?? "")
+            if is_web_url(url) {
+                let text: str = match d.first(at, "div", "snippet") { .Some(s) => d.text(s), .None => "" }
+                let when: str = ""
+                let k = at + 1
+                while k < end {
+                    if d.is_tag(k, "span") && d.attr(k, "aria-label") is .Some(label) { when = label; break }
+                    k += 1
+                }
+                hits.push(Hit { url, title: d.text(a), text: clip(text, 500), date: date_text(when), note: clip(d.attr(a, "data-author") ?? "", 60) })
+            }
+        }
+        at = end
+    }
+    Drawn { hits }
+}
+
+// Yahoo.
+
+priv fn draw_yahoo(row: u64, ask: Ask, route: autopsy.net.Route, limits: Limits) -> Drawn
+    needs { autopsy.net.Wire, Jar } fails { Failed }
+{
+    let time = since_code(row, ask)
+    let url = "https://search.yahoo.com/search?p=${form(ask.q)}"
+    if !time.is_empty() { url.push("&btf=$time") }
+    if ask.page == 1 { url.push("&iscqry=") } else { url.push("&b=${ask.page * 7 + 1}&pz=7&bct=0&xargs=0") }
+    let l: str = if ask.lang == "all" { "any" } else if ask.lang2() == "zh" { "zh_chs" } else { ask.lang2() }
+    let safe: str = match ask.safe { 0 => "p", 1 => "i", _ => "r" }
+    let slot = "yahoo|${route.name}"
+    let cookie = Jar.take(slot) ?? ""
+    let settings = "sB=${form("v=1&vm=$safe&fl=1&vl=lang_$l&pn=10&rw=new&userset=1")}"
+    // The first visit bounces through a page that sets a cookie.
+    for _ in 0..5u64 {
+        let jar = if cookie.is_empty() { settings.clone() } else { "$settings; YBV=$cookie" }
+        let a = send(autopsy.net.Call { url: url.clone(), headers: "${page_headers(ask)}Cookie: $jar\r\n", timeout_ms: limits.timeout_ms }, route)?
+        for line in autopsy.net.header_all(a.headers, "Set-Cookie") {
+            if line.starts_with("YBV=") {
+                cookie = between("$line;", "YBV=", ";")
+                if cookie.starts_with("v0.2") { Jar.put(slot, cookie, 80_000) }
+            }
+        }
+        if a.status < 300 { return read_yahoo(move a.body) }
+        let next = join_url(url, a.header("Location"))
+        if !next.starts_with("https://") || !(host_of(next) == "yahoo.com" || host_of(next).ends_with(".yahoo.com")) { fail failed(.Changed, "sent to ${host_of(next)}") }
+        url = next
+    }
+    fail failed(.Changed, "too many redirects")
+}
+
+/// Yahoo wraps links as `/RU=<address>/RK=...`.
+pub fn yahoo_link(href: str) -> str {
+    let raw = between(href, "/RU=", "/RK=")
+    if raw.is_empty() { raw = between(href, "/RU=", "/RS=") }
+    if raw.is_empty() { return href.clone() }
+    let out: str = ""
+    std.enc.push_percent_decode_lossy(mut out, raw)
+    out
+}
+
+pub fn read_yahoo(move body: Vec<u8>) -> Drawn {
+    let d = autopsy.dom.parse(move body)
+    let hits: Vec<Hit> = []
+    let at: u64 = 1
+    while at < d.len() {
+        if !(d.is_tag(at, "div") && d.class_has(at, "algo-sr")) { at += 1; continue }
+        if d.first(at, "div", "compTitle") is .Some(head) && d.first(head, "a", "") is .Some(a) {
+            let url = yahoo_link(d.attr(a, "href") ?? "")
+            let title: str = match d.first(at, "h3", "") {
+                .Some(h) => match d.first(h, "a", "") { .Some(x) => d.attr(x, "aria-label") ?? "", .None => d.text(h) }
+                .None => ""
+            }
+            if title.is_empty() { title = match d.first(at, "h3", "") { .Some(h) => d.text(h), .None => "" } }
+            let text: str = match d.first(at, "div", "compText") { .Some(t) => d.text(t), .None => "" }
+            if is_web_url(url) && !title.is_empty() { hits.push(Hit { url, title: autopsy.dom.strip(title), text: clip(text, 500) }) }
+        }
+        at = d.end(at)
+    }
+    let suggestions: Vec<str> = []
+    for i in 1..d.len() {
+        if d.is_tag(i, "div") && d.class_has(i, "AlsoTry") {
+            for a in d.all(i, "a", "") { if suggestions.len() < 8 { suggestions.push(d.text(a)) } }
+            break
+        }
+    }
+    Drawn { hits, suggestions }
+}
+
+// GMX.
+
+priv fn draw_gmx(row: u64, ask: Ask, route: autopsy.net.Route, limits: Limits) -> Drawn
+    needs { autopsy.net.Wire, std.sys.Clock } fails { Failed }
+{
+    let headers = "${page_headers(ask)}Referer: https://search.gmx.com\r\n"
+    let q = form(ask.q)
+    let first = send(autopsy.net.Call { url: "https://search.gmx.com/web/result?q=$q&page=${ask.page}", headers: headers.clone(), timeout_ms: limits.timeout_ms }, route)?
+    let page = std.text.from_utf8_lossy(first.body)
+    if page.contains("id=\"spam-messages\"") { fail failed(.Captcha, "puzzle") }
+    let hash = between(page, "&h=", "&t=")
+    if hash.is_empty() || hash.len() > 64 { fail failed(.Changed, "no page key") }
+    let now = std.sys.Clock.wall().ns / 10_000_000_000
+    let url = "https://search.gmx.com/desk?lang=en&q=$q&page=${ask.page}&h=${form(hash)}&t=$now"
+    if ask.safe > 0 { url.push("&family=True") }
+    let time = since_code(row, ask)
+    if !time.is_empty() { url.push("&time=$time") }
+    let a = send(autopsy.net.Call { url, headers, timeout_ms: limits.timeout_ms }, route)?
+    read_gmx(parse_json(a)?)
+}
+
+pub fn read_gmx(v: std.json.Value) -> Drawn {
+    let hits: Vec<Hit> = []
+    let suggestions: Vec<str> = []
+    if dig(v, "results/hits") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(item) = list.at_view(i) else { continue }
+            let url = read(item, "u")
+            if is_web_url(url) { hits.push(Hit { url, title: autopsy.dom.strip(read(item, "t")), text: clip(autopsy.dom.strip(read(item, "s")), 500) }) }
+        }
+    }
+    if dig(v, "results/rs") is .Some(list) {
+        for i in 0..std.num.min(list.len(), 8) {
+            if list.at_view(i) is .Some(item) {
+                let t = read(item, "t")
+                if !t.is_empty() { suggestions.push(t) }
+            }
+        }
+    }
+    Drawn { hits, suggestions }
+}
+
+// Smaller engines.
+
+priv fn text_of(d: autopsy.dom.Dom, at: Option<u64>) -> str { match at { .Some(i) => d.text(i), .None => "" } }
+
+pub fn read_privacywall(move body: Vec<u8>) -> Drawn {
+    let d = autopsy.dom.parse(move body)
+    let hits: Vec<Hit> = []
+    for i in 1..d.len() {
+        if !(d.is_tag(i, "div") && d.class_has(i, "result-card")) { continue }
+        let url: str = ""
+        let title: str = ""
+        let text: str = ""
+        let k = i + 1
+        while k < d.end(i) {
+            if url.is_empty() && d.is_tag(k, "a") && d.class_has(k, "result-url-anchor") { url = d.attr(k, "href") ?? "" }
+            if title.is_empty() && d.class_has(k, "result_title") { title = d.text(k) }
+            if text.is_empty() && d.class_has(k, "result-description") { text = d.text(k) }
+            k += 1
+        }
+        if is_web_url(url) && !title.is_empty() { hits.push(Hit { url, title, text: clip(text, 500) }) }
+    }
+    Drawn { hits }
+}
+
+pub fn read_rockit(move body: Vec<u8>) -> Drawn {
+    let d = autopsy.dom.parse(move body)
+    let hits: Vec<Hit> = []
+    for r in d.all(0, "div", "result-item") {
+        let .Some(a) = d.first(r, "a", "result-item--title") else { continue }
+        let url = d.attr(a, "href") ?? ""
+        if !is_web_url(url) { continue }
+        hits.push(Hit {
+            url, title: d.text(a), text: clip(text_of(d, d.first(r, "", "result-item--desc")), 500),
+            date: date_text(text_of(d, d.first(r, "", "result-item--publishedAt"))),
+        })
+    }
+    Drawn { hits }
+}
+
+pub fn read_rockit_images(move body: Vec<u8>) -> Drawn {
+    let d = autopsy.dom.parse(move body)
+    let hits: Vec<Hit> = []
+    for a in d.all(0, "a", "image-card") {
+        let url = d.attr(a, "href") ?? ""
+        let image = web_or_nothing(d.attr(a, "data-full-url") ?? "")
+        if !is_web_url(url) { continue }
+        let thumb: str = match d.first(a, "img", "") { .Some(i) => web_or_nothing(d.attr(i, "src") ?? ""), .None => "" }
+        hits.push(Hit { url, title: text_of(d, d.first(a, "div", "image-title")), thumb, image })
+    }
+    Drawn { hits }
+}
+
+pub fn read_mwmbl(v: std.json.Value) -> Drawn {
+    let hits: Vec<Hit> = []
+    for i in 0..std.num.min(v.len(), 40) {
+        let .Some(item) = v.at_view(i) else { continue }
+        let url = read(item, "url")
+        if !is_web_url(url) { continue }
+        hits.push(Hit { url, title: pieces(item, "title"), text: clip(pieces(item, "extract"), 500) })
+    }
+    Drawn { hits }
+}
+
+/// Mwmbl splits text into runs so it can mark the bold ones.
+priv fn pieces(item: std.json.Value, key: str) -> str {
+    let out: str = ""
+    if dig(item, key) is .Some(list) {
+        for i in 0..list.len() { if list.at_view(i) is .Some(run) { out.push(read(run, "value")) } }
+    }
+    autopsy.dom.squeeze(out)
+}
+
+pub fn read_wikipedia(v: std.json.Value, ask: Ask) -> Drawn {
+    let hits: Vec<Hit> = []
+    let card: Option<Card> = .None
+    if dig(v, "query/pages") is .Some(pages) {
+        // The API returns pages in no useful order, and says where each one ranked.
+        for rank in 1..=std.num.min(pages.len(), 10) {
+            for i in 0..pages.len() {
+                let .Some(p) = pages.at_view(i) else { continue }
+                let index = number(read(p, "index")) ?? 0
+                if index != rank + (ask.page - 1) * 5 && index != rank { continue }
+                let url = read(p, "fullurl")
+                if !is_web_url(url) { break }
+                let title = read(p, "title")
+                let extract = autopsy.dom.squeeze(read(p, "extract"))
+                let thumb = web_or_nothing(read(p, "thumbnail/source"))
+                let about = read(p, "description")
+                if card is .None && ask.page == 1 && !extract.is_empty() && std.text.lower(title) == std.text.lower(ask.q.trim()) && !extract.ends_with("may refer to:") {
+                    card = .Some(Card { title: title.clone(), text: clip(extract, 600), url: url.clone(), image: thumb.clone() })
+                }
+                hits.push(Hit { url, title: "$title \u{2013} Wikipedia", text: clip(if extract.is_empty() { about } else { extract }, 400), thumb })
+                break
+            }
+        }
+    }
+    Drawn { hits, card }
+}
+
+pub fn read_commons(v: std.json.Value) -> Drawn {
+    let hits: Vec<Hit> = []
+    if dig(v, "query/pages") is .Some(pages) {
+        for i in 0..pages.len() {
+            let .Some(p) = pages.at_view(i) else { continue }
+            let url = read(p, "imageinfo/0/descriptionurl")
+            if !is_web_url(url) { continue }
+            let title = read(p, "title")
+            if title.starts_with("File:") { title = autopsy.net.cut(title, 5, title.len()) }
+            hits.push(Hit {
+                url, title, thumb: web_or_nothing(read(p, "imageinfo/0/thumburl")), image: web_or_nothing(read(p, "imageinfo/0/url")),
+                note: read(p, "{imageinfo/0/width}\u{d7}{imageinfo/0/height}"),
+            })
+        }
+    }
+    Drawn { hits }
+}
+
+/// The page carries its data as `ytInitialData = {...};</script>`.
+pub fn read_youtube(page: str) -> Drawn fails { Failed } {
+    let raw = between(page, "ytInitialData = ", ";</script>")
+    if raw.is_empty() { fail failed(.Changed, "no data in the page") }
+    let v = std.json.Value.parse(raw) catch { _ => fail failed(.Changed, "not JSON") }
+    let hits: Vec<Hit> = []
+    if dig(v, "contents/twoColumnSearchResultsRenderer/primaryContents/sectionListRenderer/contents") is .Some(sections) {
+        for i in 0..sections.len() {
+            let .Some(section) = sections.at_view(i) else { continue }
+            let .Some(items) = dig(section, "itemSectionRenderer/contents") else { continue }
+            for k in 0..items.len() {
+                let .Some(item) = items.at_view(k) else { continue }
+                let .Some(video) = dig(item, "videoRenderer") else { continue }
+                let id = read(video, "videoId")
+                if id.is_empty() || id.len() > 20 { continue }
+                let channel = read(video, "ownerText/runs/0/text")
+                let text = youtube_runs(video, "detailedMetadataSnippets/0/snippetText/runs")
+                hits.push(Hit {
+                    url: "https://www.youtube.com/watch?v=$id", title: youtube_runs(video, "title/runs"),
+                    text: if text.is_empty() { channel } else { "$channel \u{2013} $text" },
+                    thumb: "https://i.ytimg.com/vi/$id/mqdefault.jpg", date: read(video, "publishedTimeText/simpleText"), note: read(video, "lengthText/simpleText"),
+                })
+            }
+        }
+    }
+    Drawn { hits }
+}
+
+priv fn youtube_runs(v: std.json.Value, path: str) -> str {
+    let out: str = ""
+    if dig(v, path) is .Some(runs) {
+        for i in 0..runs.len() { if runs.at_view(i) is .Some(run) { out.push(read(run, "text")) } }
+    }
+    autopsy.dom.squeeze(out)
+}
+
+/// arXiv answers in Atom, which the HTML reader handles as well.
+pub fn read_arxiv(move body: Vec<u8>) -> Drawn {
+    let d = autopsy.dom.parse(move body)
+    let hits: Vec<Hit> = []
+    for e in d.all(0, "entry", "") {
+        let url = text_of(d, d.first(e, "id", "")).replace("http://", "https://")
+        if !is_web_url(url) { continue }
+        let who: Vec<str> = []
+        for a in d.all(e, "author", "") { if who.len() < 3 { who.push(d.text(a)) } }
+        hits.push(Hit {
+            url, title: text_of(d, d.first(e, "title", "")), text: clip(text_of(d, d.first(e, "summary", "")), 500),
+            date: date_text(text_of(d, d.first(e, "published", ""))), note: clip(std.text.join(who, ", "), 80),
+        })
+    }
+    Drawn { hits }
+}
+
+pub fn read_bandcamp(move body: Vec<u8>) -> Drawn {
+    let d = autopsy.dom.parse(move body)
+    let hits: Vec<Hit> = []
+    for r in d.all(0, "li", "searchresult") {
+        let url = text_of(d, d.first(r, "div", "itemurl"))
+        if !url.starts_with("http") { url = "https://$url" }
+        if !is_web_url(url) { continue }
+        let thumb: str = match d.first(r, "img", "") { .Some(i) => web_or_nothing(d.attr(i, "src") ?? ""), .None => "" }
+        hits.push(Hit { url, title: text_of(d, d.first(r, "div", "heading")), text: text_of(d, d.first(r, "div", "subhead")), note: text_of(d, d.first(r, "div", "itemtype")), thumb })
+    }
+    Drawn { hits }
+}

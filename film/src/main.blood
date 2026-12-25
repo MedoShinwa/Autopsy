@@ -1,0 +1,84 @@
+/// The film program.
+///
+///     film shots  T T T ... [-w WIDTH] [-c CELL] [-o DIR]     single pictures at those seconds
+///     film frames FROM TO [-w WIDTH] [-c CELL]                raw pictures to standard output, 60 a second
+///     film sound FILE.wav                                     the sound
+namespace film
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        run() catch { e => { std.sys.Stdio.eprintln("film: $e"); 1 } }
+    }
+}
+
+priv fn number(s: str) -> f32 { (std.num.parse_f64(s) ?? 0.0).to_f32() }
+
+fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let plain: Vec<str> = []
+    let width: u64 = 1920
+    let cell: f32 = 0.062
+    let dir = "."
+    let i: u64 = 0
+    while i < args.len() {
+        if i + 1 < args.len() && args[i].starts_with("-") {
+            match args[i].clone() {
+                "-w" => { width = number(args[i + 1]).to_u64() }
+                "-c" => { cell = number(args[i + 1]) }
+                "-o" => { dir = args[i + 1].clone() }
+                _ => ()
+            }
+            i += 2
+            continue
+        }
+        plain.push(args[i].clone())
+        i += 1
+    }
+    if plain.is_empty() { std.sys.Stdio.eprintln("film shots T... | film frames FROM TO | film sound FILE.wav"); return 2 }
+    let height = width * 9 / 16
+    if plain[0] == "sound" {
+        std.sys.Fs.write(plain[1], sound())?
+        return 0
+    }
+    let film = Film.open(cell)?
+    let pic = Picture.new(width, height)
+    let out: Vec<u8> = []
+    if plain[0] == "shots" {
+        for k in 1..plain.len() {
+            // Times must go up: the blood cannot flow backwards.
+            let t = number(plain[k])
+            let t0 = std.perf.now_ns()
+            let s = film.scene(t)
+            let t1 = std.perf.now_ns()
+            film.dress(mut s)
+            pic.draw(s, film.fields)
+            let drops = s.skin.drops.len()
+            film.undress(mut s)
+            let t2 = std.perf.now_ns()
+            pic.finish(t, mut out)
+            std.sys.Stdio.eprintln("${plain[k]} s: moved ${(t1 - t0) / 1000000} ms, drew ${(t2 - t1) / 1000000} ms, $drops drops")
+            save_ppm("$dir/${plain[k]}.ppm", width, height, out)?
+        }
+        return 0
+    }
+    let first = (number(plain[1]) * 60.0 + 0.5).to_u64()
+    let last = (number(plain[2]) * 60.0 + 0.5).to_u64()
+    let t0 = std.perf.now_ns()
+    for n in first..last {
+        let t = n.to_f32() / 60.0
+        let s = film.scene(t)
+        film.dress(mut s)
+        pic.draw(s, film.fields)
+        film.undress(mut s)
+        pic.finish(t, mut out)
+        std.sys.Stdio.write_out(out)?
+        if (n - first) % 60 == 59 { std.sys.Stdio.eprintln("${n - first + 1} of ${last - first} pictures, ${(std.perf.now_ns() - t0) / 1000000 / (n - first + 1)} ms each") }
+    }
+    0
+}
+
+/// Lens glow, film look and grain for the moment `t`.
+fn Picture.finish(mut p: Picture, t: f32, mut out: Vec<u8>) needs { std.tasks.Tasks } {
+    p.bloom(0.35)
+    p.develop((t * 60.0 + 0.5).to_u64(), fade(t), mut out)
+}

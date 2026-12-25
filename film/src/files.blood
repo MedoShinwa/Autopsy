@@ -1,0 +1,10 @@
+/// Pictures as files.
+namespace film
+
+/// Writes a frame as a PPM file: a short header and then the bytes.
+pub fn save_ppm(name: str, w: u64, h: u64, rgb: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.bytes.Bytes.with_capacity(rgb.len() + 32)
+    file.push_str("P6\n$w $h\n255\n")
+    file.push_bytes(rgb)
+    std.sys.Fs.write(name, std.bytes.Bytes.into_vec(move file))?
+}

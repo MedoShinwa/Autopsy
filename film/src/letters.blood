@@ -1,0 +1,399 @@
+/// Letters: reads TrueType outlines and turns words and shapes into distance fields.
+namespace film
+
+@derive(Copy)
+pub struct Seg {
+    pub ax: f32
+    pub ay: f32
+    pub bx: f32
+    pub by: f32
+}
+
+/// A closed outline made of straight pieces, y up, in ems.
+pub struct Shape {
+    /// One list per letter, so far letters need no work.
+    pub parts: Vec<Vec<Seg>> = []
+    pub wide: f32 = 0.0
+}
+
+pub struct Font {
+    data: Vec<u8>
+    glyf: u64 = 0
+    loca: u64 = 0
+    hmtx: u64 = 0
+    cmap: u64 = 0
+    long: bool = false
+    metrics: u64 = 0
+    pub unit: f32 = 1000.0
+}
+
+priv fn u16_at(d: [u8], i: u64) -> u64 { d[i].to_u64() * 256 + d[i + 1].to_u64() }
+priv fn i16_at(d: [u8], i: u64) -> i64 { let v = u16_at(d, i).to_i64(); if v >= 32768 { v - 65536 } else { v } }
+priv fn u32_at(d: [u8], i: u64) -> u64 { u16_at(d, i) * 65536 + u16_at(d, i + 2) }
+
+pub fn Font.read(move data: Vec<u8>) -> Font {
+    let f = Font { data }
+    let d: [u8] = f.data
+    for i in 0..u16_at(d, 4) {
+        let at = 12 + i * 16
+        let off = u32_at(d, at + 8)
+        match u32_at(d, at) {
+            0x676C7966 => { f.glyf = off }
+            0x6C6F6361 => { f.loca = off }
+            0x686D7478 => { f.hmtx = off }
+            0x68656164 => { f.unit = u16_at(d, off + 18).to_f32(); f.long = u16_at(d, off + 50) == 1 }
+            0x68686561 => { f.metrics = u16_at(d, off + 34) }
+            0x636D6170 => {
+                for k in 0..u16_at(d, off + 2) {
+                    let sub = off + u32_at(d, off + 8 + k * 8)
+                    if u16_at(d, sub) == 4 { f.cmap = sub }
+                }
+            },
+            _ => ()
+        }
+    }
+    f
+}
+
+fn Font.glyph(f: Font, c: u64) -> u64 {
+    let d: [u8] = f.data
+    let n = u16_at(d, f.cmap + 6) / 2
+    for i in 0..n {
+        let end = u16_at(d, f.cmap + 14 + i * 2)
+        if c > end { continue }
+        let start = u16_at(d, f.cmap + 16 + n * 2 + i * 2)
+        if c < start { return 0 }
+        let delta = u16_at(d, f.cmap + 16 + n * 4 + i * 2)
+        let at = f.cmap + 16 + n * 6 + i * 2
+        let range = u16_at(d, at)
+        if range == 0 { return (c + delta) % 65536 }
+        let g = u16_at(d, at + range + (c - start) * 2)
+        return if g == 0 { 0 } else { (g + delta) % 65536 }
+    }
+    0
+}
+
+fn Font.advance(f: Font, g: u64) -> f32 {
+    let d: [u8] = f.data
+    u16_at(d, f.hmtx + std.num.min(g, f.metrics - 1) * 4).to_f32() / f.unit
+}
+
+/// Adds the outline of glyph `g`, moved by `dx`, `dy` (in font units).
+fn Font.outline(f: Font, g: u64, dx: f32, dy: f32, mut out: Vec<Seg>) {
+    let d: [u8] = f.data
+    let from = if f.long { u32_at(d, f.loca + g * 4) } else { u16_at(d, f.loca + g * 2) * 2 }
+    let to = if f.long { u32_at(d, f.loca + g * 4 + 4) } else { u16_at(d, f.loca + g * 2 + 2) * 2 }
+    if to <= from { return }
+    let at = f.glyf + from
+    let contours = i16_at(d, at)
+    let p = at + 10
+    if contours < 0 {
+        // Made of other glyphs.
+        loop {
+            let flags = u16_at(d, p)
+            let sub = u16_at(d, p + 2)
+            p += 4
+            let mx: f32 = 0.0
+            let my: f32 = 0.0
+            if flags & 1 != 0 { mx = i16_at(d, p).to_f32(); my = i16_at(d, p + 2).to_f32(); p += 4 } else {
+                let a = d[p].to_i64()
+                let b = d[p + 1].to_i64()
+                mx = (if a > 127 { a - 256 } else { a }).to_f32()
+                my = (if b > 127 { b - 256 } else { b }).to_f32()
+                p += 2
+            }
+            if flags & 8 != 0 { p += 2 } else if flags & 0x40 != 0 { p += 4 } else if flags & 0x80 != 0 { p += 8 }
+            f.outline(sub, dx + mx, dy + my, mut out)
+            if flags & 0x20 == 0 { break }
+        }
+        return
+    }
+    let nc = contours.to_u64()
+    let total = u16_at(d, p + (nc - 1) * 2) + 1
+    let ends = p
+    p += nc * 2
+    p += 2 + u16_at(d, p)
+    let flags: Vec<u8> = []
+    while flags.len() < total {
+        let v = d[p]
+        p += 1
+        flags.push(v)
+        if v & 8 != 0 {
+            for _ in 0..d[p].to_u64() { flags.push(v) }
+            p += 1
+        }
+    }
+    let xs: Vec<f32> = []
+    let ys: Vec<f32> = []
+    for axis in 0..2u64 {
+        let short: u8 = if axis == 0 { 2 } else { 4 }
+        let same: u8 = if axis == 0 { 16 } else { 32 }
+        let v: i64 = 0
+        for i in 0..total {
+            let fl = flags[i]
+            if fl & short != 0 {
+                let q = d[p].to_i64()
+                p += 1
+                if fl & same != 0 { v += q } else { v -= q }
+            } else if fl & same == 0 { v += i16_at(d, p); p += 2 }
+            if axis == 0 { xs.push((v.to_f32() + dx) / f.unit) } else { ys.push((v.to_f32() + dy) / f.unit) }
+        }
+    }
+    let first: u64 = 0
+    for c in 0..nc {
+        let last = u16_at(d, ends + c * 2)
+        contour(xs, ys, flags, first, last, mut out)
+        first = last + 1
+    }
+}
+
+/// One closed contour of quadratic curves.
+priv fn contour(xs: Vec<f32>, ys: Vec<f32>, flags: Vec<u8>, first: u64, last: u64, mut out: Vec<Seg>) {
+    let n = last - first + 1
+    if n < 2 { return }
+    // Start from a point on the curve.
+    let s: u64 = 0
+    while s < n && flags[first + s] & 1 == 0 { s += 1 }
+    if s == n { return }
+    let x = xs[first + s]
+    let y = ys[first + s]
+    let have = false
+    let cx: f32 = 0.0
+    let cy: f32 = 0.0
+    for k in 1..=n {
+        let i = first + (s + k) % n
+        let px = xs[i]
+        let py = ys[i]
+        if flags[i] & 1 != 0 {
+            if have { bend(x, y, cx, cy, px, py, mut out) } else { out.push(Seg { ax: x, ay: y, bx: px, by: py }) }
+            have = false
+            x = px
+            y = py
+        } else {
+            if have {
+                let mx = (cx + px) * 0.5
+                let my = (cy + py) * 0.5
+                bend(x, y, cx, cy, mx, my, mut out)
+                x = mx
+                y = my
+            }
+            cx = px
+            cy = py
+            have = true
+        }
+    }
+}
+
+priv fn bend(ax: f32, ay: f32, cx: f32, cy: f32, bx: f32, by: f32, mut out: Vec<Seg>) {
+    let n: u64 = 7
+    let x = ax
+    let y = ay
+    for i in 1..=n {
+        let t = i.to_f32() / n.to_f32()
+        let u = 1.0 - t
+        let qx = u * u * ax + 2.0 * u * t * cx + t * t * bx
+        let qy = u * u * ay + 2.0 * u * t * cy + t * t * by
+        out.push(Seg { ax: x, ay: y, bx: qx, by: qy })
+        x = qx
+        y = qy
+    }
+}
+
+/// A line of text with its left end at 0 and its baseline at 0.
+pub fn Font.text(f: Font, s: str, space: f32) -> Shape {
+    let out = Shape {}
+    let x: f32 = 0.0
+    for c in s.chars() {
+        let g = f.glyph(c.to_u64())
+        let segs: Vec<Seg> = []
+        f.outline(g, x * f.unit, 0.0, mut segs)
+        if segs.len() > 0 { out.parts.push(move segs) }
+        x += f.advance(g) + space
+    }
+    out.wide = x - space
+    out
+}
+
+/// Distance to the edge of a shape on a grid: negative inside, in ems.
+pub struct Field {
+    pub w: u64
+    pub h: u64
+    pub x0: f32
+    pub y0: f32
+    pub per: f32
+    pub wide: f32
+    pub data: Vec<f32>
+}
+
+/// How far from the letters the field reaches.
+pub const REACH: f32 = 0.55
+
+/// `per`: grid points per em.
+pub fn Shape.field(s: Shape, per: f32) -> Field needs { std.tasks.Tasks } {
+    let lx: f32 = 1000.0
+    let ly: f32 = 1000.0
+    let hx: f32 = -1000.0
+    let hy: f32 = -1000.0
+    for part in s.parts {
+        for g in part { lx = least(lx, g.ax); hx = most(hx, g.ax); ly = least(ly, g.ay); hy = most(hy, g.ay) }
+    }
+    let x0 = lx - REACH
+    let y0 = ly - REACH
+    let w = ((hx - lx + 2.0 * REACH) * per).to_u64() + 2
+    let h = ((hy - ly + 2.0 * REACH) * per).to_u64() + 2
+    let data: Vec<f32> = [REACH for _ in 0..w * h]
+    std.tasks.par_for_chunks_mut<f32>(mut data.items.view_of_mut(), w * 4, { c: u64, mut rows: [f32] =>
+        for r in 0..rows.len() / w {
+            let y = y0 + (c * 4 + r).to_f32() / per
+            for part in s.parts {
+                let a: f32 = 1000.0
+                let b: f32 = -1000.0
+                let lo: f32 = 1000.0
+                let hi: f32 = -1000.0
+                for g in part { a = least(a, g.ax); b = most(b, g.ax); lo = least(lo, g.ay); hi = most(hi, g.ay) }
+                if y < lo - REACH || y > hi + REACH { continue }
+                let i0 = most((a - REACH - x0) * per, 0.0).to_u64()
+                let i1 = std.num.min(((b + REACH - x0) * per).to_u64() + 1, w - 1)
+                for i in i0..=i1 {
+                    let x = x0 + i.to_f32() / per
+                    let best: f32 = REACH * REACH
+                    let wind: i32 = 0
+                    for g in part {
+                        let ex = g.bx - g.ax
+                        let ey = g.by - g.ay
+                        let px = x - g.ax
+                        let py = y - g.ay
+                        let t = sat((px * ex + py * ey) / (ex * ex + ey * ey + 0.0000000001))
+                        let qx = px - ex * t
+                        let qy = py - ey * t
+                        best = least(best, qx * qx + qy * qy)
+                        if (g.ay <= y) != (g.by <= y) {
+                            if g.ax + (y - g.ay) / ey * ex > x { if ey > 0.0 { wind += 1 } else { wind -= 1 } }
+                        }
+                    }
+                    let d = best.sqrt()
+                    let v = if wind != 0 { 0.0 - d } else { d }
+                    let at = r * w + i
+                    rows[at] = least(rows[at], v)
+                }
+            }
+        }
+    })
+    Field { w, h, x0, y0, per, wide: s.wide, data }
+}
+
+/// The distance at a point, in ems.
+@inline
+pub fn Field.at(f: Field, x: f32, y: f32) -> f32 {
+    let gx = (x - f.x0) * f.per
+    let gy = (y - f.y0) * f.per
+    let mw = (f.w - 2).to_f32()
+    let mh = (f.h - 2).to_f32()
+    let cx = keep(gx, 0.0, mw)
+    let cy = keep(gy, 0.0, mh)
+    let i = cx.to_u64()
+    let j = cy.to_u64()
+    let u = cx - i.to_f32()
+    let v = cy - j.to_f32()
+    let d: [f32] = f.data
+    let k = j * f.w + i
+    let a = mix(d[k], d[k + 1], u)
+    let b = mix(d[k + f.w], d[k + f.w + 1], u)
+    mix(a, b, v) + (most(gx - cx, cx - gx) + most(gy - cy, cy - gy)) / f.per
+}
+
+/// A word as separate solid letters, centred on its middle.
+pub struct Block {
+    pub bodies: Vec<Body> = []
+    /// Where each letter sits in the word, in world units.
+    pub homes: Vec<simd<f32, 4>> = []
+}
+
+/// Adds one field per letter to `fields`.
+pub fn Font.block(f: Font, s: str, space: f32, size: f32, thick: f32, mut fields: Vec<Field>) -> Block needs { std.tasks.Tasks } {
+    let out = Block {}
+    let whole = f.text(s, space)
+    for part in whole.parts {
+        let x0: f32 = 1000.0
+        let x1: f32 = -1000.0
+        let y0: f32 = 1000.0
+        let y1: f32 = -1000.0
+        for g in part { x0 = least(x0, g.ax); x1 = most(x1, g.ax); y0 = least(y0, g.ay); y1 = most(y1, g.ay) }
+        let mx = (x0 + x1) * 0.5
+        let my: f32 = 0.37
+        let moved: Vec<Seg> = [Seg { ax: g.ax - mx, ay: g.ay - my, bx: g.bx - mx, by: g.by - my } for g in part]
+        let one = Shape { wide: x1 - x0 }
+        one.parts.push(move moved)
+        let cy = (y0 + y1) * 0.5 - my
+        out.bodies.push(Body { field: fields.len(), at: vec(0.0, 0.0, 0.0), turn: Turn.none(), size, thick: thick / size, cx: 0.0, cy, hx: (x1 - x0) * 0.5 + 0.005, hy: (y1 - y0) * 0.5 + 0.005 })
+        out.homes.push(vec((mx - whole.wide * 0.5) * size, 0.0, 0.0))
+        fields.push(one.field(220.0))
+    }
+    out
+}
+
+/// A typed line: its first field, how many letters, and how wide it is.
+@derive(Copy)
+pub struct Typed {
+    pub first: u64 = 0
+    pub count: u64 = 0
+    pub wide: f32 = 0.0
+}
+
+/// One field per letter, all placed where they stand in the line: for typing.
+pub fn Font.typed(f: Font, s: str, space: f32, per: f32, mut fields: Vec<Field>) -> Typed needs { std.tasks.Tasks } {
+    let first = fields.len()
+    let whole = f.text(s, space)
+    for part in whole.parts {
+        let one = Shape { wide: whole.wide }
+        one.parts.push(part.clone())
+        fields.push(one.field(per))
+    }
+    Typed { first, count: whole.parts.len(), wide: whole.wide }
+}
+
+priv fn cubic(mut out: Vec<Seg>, ax: f32, ay: f32, p: [f32]) {
+    let x = ax
+    let y = ay
+    for i in 1..=10u64 {
+        let t = i.to_f32() / 10.0
+        let u = 1.0 - t
+        let qx = u * u * u * ax + 3.0 * u * u * t * p[0] + 3.0 * u * t * t * p[2] + t * t * t * p[4]
+        let qy = u * u * u * ay + 3.0 * u * u * t * p[1] + 3.0 * u * t * t * p[3] + t * t * t * p[5]
+        out.push(Seg { ax: x, ay: y, bx: qx, by: qy })
+        x = qx
+        y = qy
+    }
+}
+
+/// The Autopsy mark: a lens whose handle is a scalpel. The same numbers as the app's icon, over 100.
+pub fn mark_shape() -> Shape {
+    let segs: Vec<Seg> = []
+    // The handle and the blade, along their own axis.
+    let raw: Vec<Seg> = []
+    raw.push(Seg { ax: 0.655, ay: -0.13, bx: 1.055, by: -0.13 })
+    cubic(mut raw, 1.055, -0.13, [1.115, -0.13, 1.135, -0.095, 1.185, -0.095])
+    raw.push(Seg { ax: 1.185, ay: -0.095, bx: 1.265, by: -0.095 })
+    cubic(mut raw, 1.265, -0.095, [1.315, -0.095, 1.325, -0.16, 1.385, -0.16])
+    raw.push(Seg { ax: 1.385, ay: -0.16, bx: 1.995, by: -0.16 })
+    cubic(mut raw, 1.995, -0.16, [1.905, 0.08, 1.685, 0.22, 1.435, 0.19])
+    cubic(mut raw, 1.435, 0.19, [1.345, 0.18, 1.325, 0.095, 1.265, 0.095])
+    raw.push(Seg { ax: 1.265, ay: 0.095, bx: 1.185, by: 0.095 })
+    cubic(mut raw, 1.185, 0.095, [1.135, 0.095, 1.115, 0.13, 1.055, 0.13])
+    raw.push(Seg { ax: 1.055, ay: 0.13, bx: 0.655, by: 0.13 })
+    raw.push(Seg { ax: 0.655, ay: 0.13, bx: 0.655, by: -0.13 })
+    let k: f32 = 0.70710678
+    for g in raw {
+        segs.push(Seg { ax: (g.ax - g.ay) * k, ay: (g.ax + g.ay) * k * -1.0, bx: (g.bx - g.by) * k, by: (g.bx + g.by) * k * -1.0 })
+    }
+    // The ring, turning the same way as the handle outside and the other way inside.
+    for i in 0..96u64 {
+        let (s0, c0) = (i.to_f32() * 0.06544985).sin_cos()
+        let (s1, c1) = ((i + 1).to_f32() * 0.06544985).sin_cos()
+        segs.push(Seg { ax: 0.685 * c1, ay: 0.685 * s1, bx: 0.685 * c0, by: 0.685 * s0 })
+        segs.push(Seg { ax: 0.515 * c0, ay: 0.515 * s0, bx: 0.515 * c1, by: 0.515 * s1 })
+    }
+    let out = Shape { wide: 1.41 }
+    out.parts.push(move segs)
+    out
+}

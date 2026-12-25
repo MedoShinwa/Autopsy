@@ -1,0 +1,184 @@
+namespace autopsy
+
+priv fn b(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+test "google: token and results" {
+    let js = r#"(function(opts_){x()})({"cx":"p","cse_token":"AB:12","cselibVersion":"v1","exp":["cc","apo"],"uiOptions":{"a":[{"b":1}]}});"#
+    let t = google_token(js) catch { e => { assert e.detail == ""; "" } }
+    assert t == "" || t == "&cse_tok=AB%3A12&cselibv=v1&exp=cc%2Capo"
+    let flat = google_token(r#"x({"cse_token":"AB:12","cselibVersion":"v1","exp":["cc","apo"]});"#)?
+    assert flat == "&cse_tok=AB%3A12&cselibv=v1&exp=cc%2Capo"
+    let d = read_google(r#"/*O_o*/ _({"results":[{"unescapedUrl":"https://a.example/x","titleNoFormatting":"A &amp; B","contentNoFormatting":"text"}]});"#, false)?
+    assert d.hits.len() == 1 && d.hits[0].title == "A & B"
+    match (try read_google(r#"_({"error":{"code":429,"message":"slow down"}});"#, false)) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.why is .Limited(_),
+    }
+}
+
+test "duckduckgo: results, ads and puzzles" {
+    let page = r#"<div id="links"><div class="result results_links results_links_deep web-result "><div class="links_main"><h2 class="result__title"><a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fa.example%2Fp%3Fq%3D1&amp;rut=1">Title A</a></h2><a class="result__snippet" href="x">Snippet <b>A</b></a></div></div><div class="result results_links result--ad web-result"><h2><a class="result__a" href="https://duckduckgo.com/y.js?ad">Ad</a></h2></div><div class="result web-result"><h2><a class="result__a" href="https://b.example/">B</a></h2></div></div>"#
+    let d = read_duckduckgo(b(page))?
+    assert d.hits.len() == 2
+    assert d.hits[0].url == "https://a.example/p?q=1"
+    assert d.hits[0].text == "Snippet A"
+    assert (try read_duckduckgo(b("<form id=\"challenge-form\" action=x></form>"))) is .Err(_)
+}
+
+test "bing: wrapped links" {
+    // a1 + base64url("https://a.example/x")
+    let page = r#"<ol id="b_results"><li class="b_algo" data-id><h2><a href="https://www.bing.com/ck/a?!&amp;&amp;p=1&amp;u=a1aHR0cHM6Ly9hLmV4YW1wbGUveA&amp;ntb=1">Title</a></h2><div class="b_caption"><p class="x">Caption text</p></div></li><li class="b_ad"><h2><a href="https://ad.example">Ad</a></h2></li><li class="b_algo"><h2><a href="https://b.example/">B</a></h2></li></ol>"#
+    let d = read_bing(b(page))?
+    assert d.hits.len() == 2
+    assert d.hits[0].url == "https://a.example/x"
+    assert d.hits[0].text == "Caption text"
+}
+
+test "bing images and news" {
+    let pics = read_bing_images(b(r#"<ul class="dgControl_list"><li><a class="iusc" m="{&quot;purl&quot;:&quot;https://p.example/page&quot;,&quot;murl&quot;:&quot;https://p.example/i.jpg&quot;,&quot;turl&quot;:&quot;https://tse.example/t.jpg&quot;,&quot;t&quot;:&quot;A cat&quot;}" href="x"></a></li></ul>"#))
+    assert pics.hits.len() == 1
+    assert pics.hits[0].image == "https://p.example/i.jpg" && pics.hits[0].title == "A cat"
+    let news = read_bing_news(b(r#"<div class="news-card newsitem cardcommon"><div class="source"><span aria-label="3 hours ago">3h</span></div><a class="title" href="https://n.example/s" data-author="The Paper">Headline</a><div class="snippet" title="x">Story</div></div>"#))
+    assert news.hits.len() == 1
+    assert news.hits[0].date == "3 hours ago" && news.hits[0].note == "The Paper"
+}
+
+test "yahoo: wrapped links and titles" {
+    let page = r#"<ol><li><div class="dd algo algo-sr relsrch"><div class="compTitle options-toggle"><h3 class="title"><a href="https://r.search.yahoo.com/_ylt=A/RV=2/RE=1/RO=10/RU=https%3a%2f%2fa.example%2fx/RK=2/RS=abc-" aria-label="Title &lt;b&gt;A&lt;/b&gt;"><span>junk</span></a></h3></div><div class="compText aAbs"><p>Text A</p></div></div></li></ol><div class="AlsoTry"><table><tr><td><a>more a</a></table></div>"#
+    let d = read_yahoo(b(page))
+    assert d.hits.len() == 1
+    assert d.hits[0].url == "https://a.example/x"
+    assert d.hits[0].title == "Title A"
+    assert d.suggestions == ["more a"]
+}
+
+test "gmx, privacywall and searchrockit" {
+    let g = read_gmx(std.json.Value.parse(r#"{"results":{"rs":[{"t":"idea"}],"hits":[{"u":"https://a.example/","t":"<b>A</b>","s":"s"}]}}"#)?)
+    assert g.hits[0].title == "A" && g.suggestions == ["idea"]
+    let p = read_privacywall(b(r#"<div id="pw-results-main"><div class="card result-card"><a class="result-url-anchor" href="https://a.example/"><div class="result_title">T</div></a><div class="result-description">D</div></div></div>"#))
+    assert p.hits.len() == 1 && p.hits[0].text == "D"
+    let r = read_rockit(b(r#"<div class="results-list"><div class="result-item"><a class="result-item--title" href="https://a.example/">T</a><a class="result-item--desc">D</a><span class="result-item--publishedAt">2026-12-01</span></div></div>"#))
+    assert r.hits.len() == 1 && r.hits[0].date == "2026-12-01"
+    let i = read_rockit_images(b(r#"<div class="image-grid"><a class="image-card" href="https://a.example/" data-full-url="https://a.example/f.png"><img src="https://a.example/t.png"><div class="image-title">T</div></a></div>"#))
+    assert i.hits.len() == 1 && i.hits[0].image == "https://a.example/f.png"
+}
+
+test "wikipedia: order and card" {
+    let v = std.json.Value.parse(r#"{"query":{"pages":[{"pageid":2,"title":"Blood type","index":2,"extract":"A blood type is.","fullurl":"https://en.wikipedia.org/wiki/Blood_type"},{"pageid":1,"title":"Blood","index":1,"extract":"Blood is a body fluid.","fullurl":"https://en.wikipedia.org/wiki/Blood","thumbnail":{"source":"https://upload.example/b.jpg"}}]}}"#)?
+    let d = read_wikipedia(v, Ask { q: "blood" })
+    assert d.hits.len() == 2
+    assert d.hits[0].url.ends_with("/Blood")
+    assert d.card is .Some(c) && c.title == "Blood" && c.image == "https://upload.example/b.jpg"
+}
+
+test "commons, youtube, arxiv and bandcamp" {
+    let c = read_commons(std.json.Value.parse(r#"{"query":{"pages":[{"title":"File:Cat.jpg","imageinfo":[{"url":"https://u.example/Cat.jpg","thumburl":"https://u.example/t.jpg","descriptionurl":"https://c.example/File:Cat.jpg","width":10,"height":20}]}]}}"#)?)
+    assert c.hits[0].title == "Cat.jpg" && c.hits[0].note == "10\u{d7}20"
+    let y = read_youtube(r#"<script>var ytInitialData = {"contents":{"twoColumnSearchResultsRenderer":{"primaryContents":{"sectionListRenderer":{"contents":[{"itemSectionRenderer":{"contents":[{"adSlotRenderer":{}},{"videoRenderer":{"videoId":"abc","title":{"runs":[{"text":"Vid"}]},"ownerText":{"runs":[{"text":"Chan"}]},"lengthText":{"simpleText":"1:02"}}}]}}]}}}}};</script>"#)?
+    assert y.hits.len() == 1 && y.hits[0].note == "1:02" && y.hits[0].url.ends_with("v=abc")
+    let a = read_arxiv(b("<?xml version=\"1.0\"?><feed><title>q</title><entry><id>http://arxiv.org/abs/1</id><published>2026-01-02T00:00:00Z</published><title>A\n  Paper</title><summary>Sum</summary><author><name>N One</name></author></entry></feed>"))
+    assert a.hits.len() == 1 && a.hits[0].title == "A Paper" && a.hits[0].date == "2026-01-02" && a.hits[0].note == "N One"
+    let bc = read_bandcamp(b(r#"<ul><li class="searchresult data-search"><div class="art"><img src="https://f.example/a.jpg"></div><div class="itemtype">ALBUM</div><div class="heading"><a href="x">Name</a></div><div class="subhead">by X</div><div class="itemurl"><a href="x">https://x.example/album/name</a></div></li></ul>"#))
+    assert bc.hits.len() == 1 && bc.hits[0].text == "by X"
+}
+
+test "mwmbl joins its pieces" {
+    let v = std.json.Value.parse(r#"[{"url":"https://a.example/","title":[{"value":"One "},{"value":"two"}],"extract":[{"value":"x"}]}]"#)?
+    assert read_mwmbl(v).hits[0].title == "One two"
+}
+
+test "addresses are filled in and safely encoded" {
+    let row = donor_at("brave") ?? 0
+    let url = address(row, Ask { q: "a b&c=#", page: 2, safe: 2, since: .Week })
+    assert url == "https://api.search.brave.com/res/v1/web/search?q=a+b%26c%3D%23&count=20&offset=1&safesearch=strict&freshness=pw"
+    for i in 0..DONORS.len() {
+        if DONORS[i].url.is_empty() { continue }
+        let u = address(i, Ask { q: "{page} caf\u{e9}", page: 3 })
+        assert (try http.parse_url(u)).is_ok()
+        assert u.contains("%7Bpage%7D+caf%C3%A9")
+    }
+}
+
+test "every engine has its own name and bang" {
+    for i in 0..DONORS.len() {
+        for k in 0..i {
+            assert DONORS[i].name != DONORS[k].name
+            assert DONORS[i].bang != DONORS[k].bang
+        }
+        assert DONORS[i].weight >= 1 && DONORS[i].weight <= 10
+    }
+}
+
+test "relative links" {
+    assert join_url("https://a.b/x/y?z=1", "/q") == "https://a.b/q"
+    assert join_url("https://a.b/x/y?z=1", "q") == "https://a.b/x/q"
+    assert join_url("https://a.b/x/y?z=1", "?p") == "https://a.b/x/y?p"
+    assert join_url("https://a.b", "//c.d/e") == "https://c.d/e"
+}
+
+test "refusals are told apart" {
+    let limited = autopsy.net.Answer { status: 429, headers: "retry-after: 30\r\n", body: [] }
+    assert (try judge(limited)) is .Err(e) && e.why == .Limited(30)
+    let hub = autopsy.net.Answer { status: 403, headers: "X-RateLimit-Remaining: 0\r\n", body: [] }
+    assert (try judge(hub)) is .Err(e) && e.why is .Limited(_)
+    let wall = autopsy.net.Answer { status: 403, headers: "", body: b("<title>Captcha</title>") }
+    assert (try judge(wall)) is .Err(e) && e.why == .Captcha
+    assert (try judge(autopsy.net.Answer { status: 200, headers: "", body: [] })) is .Ok(_)
+}
+
+/// A plain pseudo-random sequence, so this test runs as native code and covers many cases quickly.
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+@overflow(wrap)
+priv fn Dice.pick(mut d: Dice, n: u64) -> u64 {
+    d.state = d.state ^ (d.state << 13)
+    d.state = d.state ^ (d.state >> 7)
+    d.state = d.state ^ (d.state << 17)
+    (d.state >> 11) % n
+}
+
+test "no answer, however broken, stops the program" {
+    let random = Dice { state: 0x9e37_79b9_7f4a_7c15 }
+    for _ in 0..6000u64 { chew(mut random) }
+    assert random.state != 0
+}
+
+priv fn chew(mut random: Dice) {
+    let parts: [str; 40] = [
+        "<div class=\"web-result\">", "<li class=\"b_algo\">", "<h2>", "</h2>", "<a class=\"result__a\" href=\"", "https://a.example/", "\">", "</a>", "</div>", "<p>",
+        "<div class=\"algo-sr\">", "<div class=\"compTitle\">", "/RU=https%3a%2f", "/RK=", "uddg=", "%", "%2", "&u=a1", "bing.com/ck/a?", "aHR0c",
+        "{", "}", "[", "]", "\"results\":", "\"url\":", "\"https://b.example\"", ",", "null", "ytInitialData = ", ";</script>", "({", "});", "\"cse_token\":\"x\"", "<entry>", "<id>", "<a class=\"iusc\" m=\"{", "newsitem", "\u{e9}\u{1f9db}", "&#x",
+    ]
+    let page = std.bytes.Bytes.new()
+    for _ in 0..random.pick(50) {
+        if random.pick(8) == 0 { page.push_byte(random.pick(256).to_u8()) } else { page.push_str(parts[random.pick(parts.len())]) }
+    }
+    let raw = page.into_vec()
+    let text = std.text.from_utf8_lossy(raw)
+    let n: u64 = 0
+    n += match (try read_duckduckgo(raw.clone())) { .Ok(d) => d.hits.len(), .Err(_) => 0 }
+    n += match (try read_bing(raw.clone())) { .Ok(d) => d.hits.len(), .Err(_) => 0 }
+    n += read_yahoo(raw.clone()).hits.len() + read_bing_images(raw.clone()).hits.len() + read_bing_news(raw.clone()).hits.len()
+    n += read_privacywall(raw.clone()).hits.len() + read_rockit(raw.clone()).hits.len() + read_rockit_images(raw.clone()).hits.len()
+    n += read_arxiv(raw.clone()).hits.len() + read_bandcamp(raw.clone()).hits.len()
+    n += match (try read_google(text, true)) { .Ok(d) => d.hits.len(), .Err(_) => 0 }
+    n += match (try read_youtube(text)) { .Ok(d) => d.hits.len(), .Err(_) => 0 }
+    n += match (try google_token(text)) { .Ok(_) => 1, .Err(_) => 0 }
+    let v: Option<std.json.Value> = try std.json.Value.parse_bytes(raw)
+    if v is .Some(j) {
+        for i in 0..DONORS.len() { n += read_hits(j, i).len() }
+        n += read_mwmbl(j).hits.len() + read_gmx(j).hits.len() + read_commons(j).hits.len()
+    }
+    assert n < 100_000
+}
+
+test "every bundled certificate root is one the TLS package accepts" {
+    let store = tls.TrustStore.new()
+    let roots = autopsy.roots.common()
+    for der in roots {
+        let ok: Option<()> = try store.insert_der(der)
+        assert ok is .Some(_)
+    }
+    assert roots.len() == 35 && store.len() == 35
+}

@@ -1,0 +1,38 @@
+namespace autopsy
+
+test "tracking parameters go and real ones stay" {
+    assert clean_url("https://a.b/x?utm_source=n&id=7&fbclid=1#top") == "https://a.b/x?id=7#top"
+    assert clean_url("https://a.b/x?gclid=1") == "https://a.b/x"
+    assert clean_url("https://a.b/x") == "https://a.b/x"
+}
+
+test "the same page is recognised under different spellings" {
+    let a = same_page_key("https://www.Example.com/a/")
+    assert a == same_page_key("http://example.com/a#part")
+    assert a == same_page_key("https://m.example.com/a?utm_medium=x")
+    assert a != same_page_key("https://example.com/b")
+}
+
+test "hosts and links" {
+    assert host_of("https://www.example.com:8443/x?y") == "example.com"
+    assert host_of("nonsense") == ""
+    assert is_web_url("https://example.com/?q=1")
+    assert !is_web_url("javascript:alert(1)")
+    assert !is_web_url("https://a/\"onclick=x")
+}
+
+test "clip never splits a character" {
+    assert clip("caf\u{e9}s", 4) == "caf\u{2026}"
+    assert clip("abc", 4) == "abc"
+}
+
+test "address helpers never trap" (seed: u64, mut random: std.Tape) {
+    let parts: [str; 14] = ["https://", "http://", "www.", "m.", "a", ".", "/", "?", "#", "&", "=", "utm_x", "@", ":\u{e9}"]
+    let s: str = ""
+    for _ in 0..random.pick(14) { s.push(parts[random.pick(parts.len())]) }
+    let _ = clean_url(s)
+    let _ = same_page_key(s)
+    let _ = is_web_url(s)
+    let _ = between(s, "/", "=")
+    assert clip(s, random.pick(12)).len() <= s.len() + 3
+}

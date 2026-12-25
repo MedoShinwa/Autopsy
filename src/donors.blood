@@ -1,0 +1,173 @@
+/// The engines Autopsy draws from. An engine is one row of data; most need no code of their own.
+///
+/// Request formats follow SearXNG's engines (AGPL-3.0), which are kept current by its community.
+namespace autopsy
+
+/// How a row is read. `Json` rows are described completely by their paths.
+@derive(Copy, Eq, Show)
+pub enum Kind { Json, Google, DuckDuckGo, Bing, BingImages, BingNews, Yahoo, Gmx, PrivacyWall, Rockit, RockitImages, Keenable, Mwmbl, Wikipedia, Commons, YouTube, Arxiv, Bandcamp }
+
+/// A path walks a JSON answer (`data/web/results`, `title/0`). `a;b` takes the first that is not
+/// empty. A text with `{path}` in it is a template, and is empty when any part is missing.
+/// `{path|time}` shows seconds as `m:ss`, `{path|msec}` milliseconds.
+pub struct Donor {
+    pub name: str
+    pub label: str
+    /// `!bang` that picks this engine.
+    pub bang: str
+    pub category: Category
+    /// Rows with one `group` are one company: a limit on one rests them all.
+    pub group: str
+    /// How good its results usually are, 1 to 10.
+    pub weight: u64
+    /// The least time between two requests, in milliseconds.
+    pub gap_ms: u64
+    pub kind: Kind = .Json
+    /// `{q}` query, `{page}` from 1, `{page0}` from 0, `{off}` results to skip, `{lang}`, `{safe}`, `{since}`.
+    pub url: str = ""
+    pub size: u64 = 20
+    pub pages: bool = true
+    pub safe: [str; 3] = ["", "", ""]
+    /// Day, week, month, year. Empty means the engine cannot filter by date.
+    pub since: [str; 4] = ["", "", "", ""]
+    pub list: str = ""
+    pub link: str = ""
+    pub title: str = ""
+    pub text: str = ""
+    pub thumb: str = ""
+    pub image: str = ""
+    pub date: str = ""
+    pub note: str = ""
+    /// The setting that holds its API key. Rows with one sleep until it is set.
+    pub key: str = ""
+    /// The header the key goes in.
+    pub key_header: str = ""
+    /// Asked beside the others instead of competing with them.
+    pub always: bool = false
+}
+
+pub const DONORS: [Donor; 50] = [
+    // The web.
+    Donor { name: "google", label: "Google", bang: "g", category: .General, group: "google", weight: 10, gap_ms: 2500, kind: .Google, since: ["d", "d", "d", "d"] },
+    Donor { name: "brave", label: "Brave", bang: "br", category: .General, group: "brave", weight: 10, gap_ms: 1100, url: "https://api.search.brave.com/res/v1/web/search?q={q}&count=20&offset={page0}&safesearch={safe}{since}", safe: ["off", "moderate", "strict"], since: ["&freshness=pd", "&freshness=pw", "&freshness=pm", "&freshness=py"], list: "web/results", link: "url", title: "title", text: "description", thumb: "thumbnail/src", date: "page_age", key: "brave", key_header: "X-Subscription-Token" },
+    Donor { name: "duckduckgo", label: "DuckDuckGo", bang: "ddg", category: .General, group: "duckduckgo", weight: 9, gap_ms: 3000, kind: .DuckDuckGo, pages: false, since: ["d", "w", "m", "y"] },
+    Donor { name: "bing", label: "Bing", bang: "bi", category: .General, group: "bing", weight: 8, gap_ms: 1500, kind: .Bing, pages: false },
+    Donor { name: "yahoo", label: "Yahoo", bang: "yh", category: .General, group: "yahoo", weight: 8, gap_ms: 2000, kind: .Yahoo, since: ["d", "w", "m", ""] },
+    Donor { name: "gmx", label: "GMX", bang: "gmx", category: .General, group: "gmx", weight: 8, gap_ms: 2500, kind: .Gmx, since: ["d", "w", "m", "y"] },
+    Donor { name: "findborg", label: "FindBorg", bang: "fb", category: .General, group: "findborg", weight: 7, gap_ms: 1500, url: "https://www.findborg.com/apis/proxy.php?q={q}&type=search{since}", pages: false, since: ["&time=day", "&time=week", "&time=month", "&time=year"], list: "data/web/results", link: "url", title: "title", text: "description", thumb: "thumbnail/src", date: "page_age;age" },
+    Donor { name: "privacywall", label: "PrivacyWall", bang: "pw", category: .General, group: "privacywall", weight: 7, gap_ms: 1500, kind: .PrivacyWall, pages: false, since: ["day", "week", "month", "year"] },
+    Donor { name: "keenable", label: "Keenable", bang: "kn", category: .General, group: "keenable", weight: 6, gap_ms: 1500, kind: .Keenable, pages: false, list: "results", link: "url", title: "title", text: "snippet", date: "published_at" },
+    Donor { name: "yep", label: "Yep", bang: "yep", category: .General, group: "yep", weight: 6, gap_ms: 1000, url: "https://api.yep.com/search?query={q}&safeSearch={safe}&limit=20", pages: false, safe: ["off", "moderate", "strict"], list: "1/results", link: "url", title: "title", text: "snippet" },
+    Donor { name: "searchrockit", label: "SearchRockit", bang: "sr", category: .General, group: "searchrockit", weight: 6, gap_ms: 1500, kind: .Rockit, url: "https://searchrockit.com/results/web?q={q}&p={page}" },
+    Donor { name: "purili", label: "Purili", bang: "pu", category: .General, group: "purili", weight: 6, gap_ms: 1500, url: "https://puri.li/api/search?q={q}&page={page}", list: "results", link: "url", title: "title", text: "description" },
+    Donor { name: "readerfunded", label: "ReaderFunded", bang: "rf", category: .General, group: "readerfunded", weight: 5, gap_ms: 1500, url: "https://readerfunded.com/api/search?q={q}&top=20&lang={lang}{since}", pages: false, since: ["&t=day", "&t=week", "&t=month", "&t=year"], list: "results", link: "url", title: "title;url", text: "snippet", date: "published" },
+    Donor { name: "marginalia", label: "Marginalia", bang: "mar", category: .General, group: "marginalia", weight: 4, gap_ms: 1000, url: "https://api2.marginalia-search.com/search?page={page}&count=20&nsfw={safe}&query={q}", safe: ["0", "1", "1"], list: "results", link: "url", title: "title", text: "description", key: "marginalia", key_header: "API-Key" },
+    Donor { name: "mwmbl", label: "Mwmbl", bang: "mw", category: .General, group: "mwmbl", weight: 4, gap_ms: 500, kind: .Mwmbl, pages: false },
+    Donor { name: "wiby", label: "Wiby", bang: "wib", category: .General, group: "wiby", weight: 2, gap_ms: 1000, url: "https://wiby.me/json/?q={q}&p={page}", link: "URL", title: "Title", text: "Snippet" },
+    Donor { name: "wikipedia", label: "Wikipedia", bang: "wp", category: .General, group: "wikimedia", weight: 6, gap_ms: 200, kind: .Wikipedia, size: 5, always: true },
+
+    // Pictures.
+    Donor { name: "google images", label: "Google Images", bang: "gi", category: .Images, group: "google", weight: 10, gap_ms: 2500, kind: .Google, since: ["d", "d", "d", "d"] },
+    Donor { name: "bing images", label: "Bing Images", bang: "bii", category: .Images, group: "bing", weight: 9, gap_ms: 1500, kind: .BingImages, size: 35, since: ["1440", "10080", "44640", "525600"] },
+    Donor { name: "findborg images", label: "FindBorg", bang: "fbi", category: .Images, group: "findborg", weight: 7, gap_ms: 1500, url: "https://www.findborg.com/apis/proxy.php?q={q}&type=images", pages: false, list: "data/results", link: "url", title: "title", text: "source", thumb: "thumbnail/src", image: "properties/url", note: "{properties/width}\u{d7}{properties/height}" },
+    Donor { name: "searchrockit images", label: "SearchRockit", bang: "sri", category: .Images, group: "searchrockit", weight: 6, gap_ms: 1500, kind: .RockitImages, url: "https://searchrockit.com/results/images?q={q}&p={page}" },
+    Donor { name: "openverse", label: "Openverse", bang: "opv", category: .Images, group: "openverse", weight: 6, gap_ms: 1000, url: "https://api.openverse.org/v1/images/?q={q}&page={page}&page_size=20&format=json", list: "results", link: "foreign_landing_url", title: "title", text: "creator", thumb: "thumbnail", image: "url", note: "{width}\u{d7}{height}" },
+    Donor { name: "wikicommons", label: "Wikimedia Commons", bang: "wc", category: .Images, group: "wikimedia", weight: 6, gap_ms: 200, kind: .Commons },
+
+    // Video.
+    Donor { name: "youtube", label: "YouTube", bang: "yt", category: .Videos, group: "youtube", weight: 10, gap_ms: 1500, kind: .YouTube, pages: false, since: ["Ag", "Aw", "BA", "BQ"] },
+    Donor { name: "dailymotion", label: "Dailymotion", bang: "dm", category: .Videos, group: "dailymotion", weight: 6, gap_ms: 1000, url: "https://api.dailymotion.com/videos?search={q}&page={page}&limit=15&sort=relevance&password_protected=false&private=false&family_filter={safe}&fields=title%2Curl%2Cdescription%2Ccreated_time%2Cduration%2Cthumbnail_360_url", safe: ["false", "true", "true"], list: "list", link: "url", title: "title", text: "description", thumb: "thumbnail_360_url", date: "created_time", note: "{duration|time}" },
+    Donor { name: "findborg videos", label: "FindBorg", bang: "fbv", category: .Videos, group: "findborg", weight: 6, gap_ms: 1500, url: "https://www.findborg.com/apis/proxy.php?q={q}&type=videos", pages: false, list: "data/results", link: "url", title: "title", text: "description", thumb: "thumbnail/src", date: "page_age;age", note: "video/duration" },
+    Donor { name: "sepiasearch", label: "PeerTube", bang: "sep", category: .Videos, group: "sepiasearch", weight: 4, gap_ms: 1000, url: "https://sepiasearch.org/api/v1/search/videos?search={q}&start={off}&count=10&sort=-match&nsfw={safe}", size: 10, safe: ["both", "false", "false"], list: "data", link: "url", title: "name", text: "description", thumb: "thumbnailUrl;previewUrl", date: "publishedAt", note: "{duration|time}" },
+
+    // News.
+    Donor { name: "bing news", label: "Bing News", bang: "bin", category: .News, group: "bing", weight: 8, gap_ms: 1500, kind: .BingNews, size: 10, since: ["4", "7", "9", ""] },
+    Donor { name: "findborg news", label: "FindBorg", bang: "fbn", category: .News, group: "findborg", weight: 7, gap_ms: 1500, url: "https://www.findborg.com/apis/proxy.php?q={q}&type=news{since}", pages: false, since: ["&time=day", "&time=week", "&time=month", "&time=year"], list: "data/results", link: "url", title: "title", text: "description", thumb: "thumbnail/src", date: "page_age;age" },
+    Donor { name: "purili news", label: "Purili", bang: "pun", category: .News, group: "purili", weight: 6, gap_ms: 1500, url: "https://puri.li/api/news?q={q}&page={page}", pages: false, list: "items", link: "url", title: "title", text: "description", date: "publishedAt" },
+    Donor { name: "searchrockit news", label: "SearchRockit", bang: "srn", category: .News, group: "searchrockit", weight: 6, gap_ms: 1500, kind: .Rockit, url: "https://searchrockit.com/results/news?q={q}&p={page}" },
+
+    // Code.
+    Donor { name: "github", label: "GitHub", bang: "gh", category: .It, group: "github", weight: 9, gap_ms: 6000, url: "https://api.github.com/search/repositories?q={q}&per_page=15&page={page}", list: "items", link: "html_url", title: "full_name", text: "description", thumb: "owner/avatar_url", date: "pushed_at", note: "{stargazers_count} stars" },
+    Donor { name: "stackoverflow", label: "Stack Overflow", bang: "st", category: .It, group: "stackexchange", weight: 8, gap_ms: 1000, url: "https://api.stackexchange.com/2.3/search/advanced?q={q}&page={page}&pagesize=10&site=stackoverflow&sort=relevance&order=desc", list: "items", link: "link", title: "title", text: "tags", date: "last_activity_date", note: "{score} votes, {answer_count} answers" },
+    Donor { name: "hackernews", label: "Hacker News", bang: "hn", category: .It, group: "algolia", weight: 6, gap_ms: 500, url: "https://hn.algolia.com/api/v1/search?query={q}&tags=story&page={page0}&hitsPerPage=15", list: "hits", link: "url;https://news.ycombinator.com/item?id={objectID}", title: "title", text: "story_text", date: "created_at", note: "{points} points, {num_comments} comments" },
+    Donor { name: "mdn", label: "MDN", bang: "mdn", category: .It, group: "mdn", weight: 6, gap_ms: 500, url: "https://developer.mozilla.org/api/v1/search?q={q}&page={page}", list: "documents", link: "https://developer.mozilla.org{mdn_url}", title: "title", text: "summary" },
+    Donor { name: "npm", label: "npm", bang: "npm", category: .It, group: "npm", weight: 5, gap_ms: 500, url: "https://registry.npmjs.org/-/v1/search?text={q}&size=15&from={off}", size: 15, list: "objects", link: "package/links/npm", title: "package/name", text: "package/description", date: "package/date", note: "v{package/version}" },
+    Donor { name: "docker hub", label: "Docker Hub", bang: "dh", category: .It, group: "docker", weight: 5, gap_ms: 1000, url: "https://hub.docker.com/api/search/v3/catalog/search?query={q}&from={off}&size=15", size: 15, list: "results", link: "https://hub.docker.com/r/{slug}", title: "name", text: "short_description", thumb: "logo_url/small", date: "updated_at", note: "{star_count} stars" },
+    Donor { name: "packagist", label: "Packagist", bang: "pack", category: .It, group: "packagist", weight: 3, gap_ms: 1000, url: "https://packagist.org/search.json?q={q}&page={page}", list: "results", link: "url", title: "name", text: "description", note: "{downloads} installs" },
+
+    // Science.
+    Donor { name: "openalex", label: "OpenAlex", bang: "oa", category: .Science, group: "openalex", weight: 8, gap_ms: 500, url: "https://api.openalex.org/works?search={q}&per-page=15&page={page}", list: "results", link: "doi;id", title: "display_name", text: "primary_location/source/display_name", date: "publication_date", note: "{cited_by_count} citations" },
+    Donor { name: "arxiv", label: "arXiv", bang: "arx", category: .Science, group: "arxiv", weight: 8, gap_ms: 3000, kind: .Arxiv, size: 10 },
+    Donor { name: "europepmc", label: "Europe PMC", bang: "epmc", category: .Science, group: "europepmc", weight: 7, gap_ms: 1000, url: "https://www.ebi.ac.uk/europepmc/webservices/rest/search?query={q}&format=json&resultType=core&pageSize=15", pages: false, list: "resultList/result", link: "https://europepmc.org/article/{source}/{id}", title: "title", text: "abstractText", date: "firstPublicationDate", note: "journalInfo/journal/title" },
+    Donor { name: "crossref", label: "Crossref", bang: "cr", category: .Science, group: "crossref", weight: 6, gap_ms: 1000, url: "https://api.crossref.org/works?query={q}&rows=15&offset={off}", size: 15, list: "message/items", link: "resource/primary/URL;URL", title: "title/0", text: "abstract", date: "published/date-parts/0/0", note: "container-title/0" },
+
+    // Everything else.
+    Donor { name: "deezer", label: "Deezer", bang: "dz", category: .Music, group: "deezer", weight: 8, gap_ms: 500, url: "https://api.deezer.com/search?q={q}&index={off}", size: 25, list: "data", link: "link", title: "title", text: "{artist/name} \u{2013} {album/title}", thumb: "album/cover_medium", note: "{duration|time}" },
+    Donor { name: "itunes", label: "Apple Music", bang: "it", category: .Music, group: "itunes", weight: 7, gap_ms: 3000, url: "https://itunes.apple.com/search?term={q}&media=music&limit=25", pages: false, list: "results", link: "trackViewUrl", title: "trackName", text: "{artistName} \u{2013} {collectionName}", thumb: "artworkUrl100", date: "releaseDate", note: "{trackTimeMillis|msec}" },
+    Donor { name: "bandcamp", label: "Bandcamp", bang: "bc", category: .Music, group: "bandcamp", weight: 6, gap_ms: 2000, kind: .Bandcamp },
+    Donor { name: "openstreetmap", label: "OpenStreetMap", bang: "osm", category: .Map, group: "openstreetmap", weight: 9, gap_ms: 1100, url: "https://nominatim.openstreetmap.org/search?q={q}&format=jsonv2&limit=15", pages: false, link: "https://www.openstreetmap.org/{osm_type}/{osm_id}", title: "name;display_name", text: "display_name", note: "{lat}, {lon}" },
+    Donor { name: "internet archive", label: "Internet Archive", bang: "ia", category: .Files, group: "archive", weight: 8, gap_ms: 1000, url: "https://archive.org/advancedsearch.php?q={q}&fl%5B%5D=identifier&fl%5B%5D=title&fl%5B%5D=description&fl%5B%5D=mediatype&fl%5B%5D=publicdate&rows=20&page={page}&output=json", list: "response/docs", link: "https://archive.org/details/{identifier}", title: "title", text: "description", thumb: "https://archive.org/services/img/{identifier}", date: "publicdate", note: "mediatype" },
+    Donor { name: "openlibrary", label: "Open Library", bang: "ol", category: .Files, group: "archive", weight: 7, gap_ms: 1000, url: "https://openlibrary.org/search.json?q={q}&limit=20&page={page}&fields=key%2Ctitle%2Cauthor_name%2Cfirst_publish_year", list: "docs", link: "https://openlibrary.org{key}", title: "title", text: "author_name", date: "first_publish_year", note: "book" },
+    Donor { name: "lemmy", label: "Lemmy", bang: "le", category: .Social, group: "lemmy", weight: 7, gap_ms: 1000, url: "https://lemmy.ml/api/v3/search?q={q}&page={page}&type_=Posts&sort=TopAll&limit=15", list: "posts", link: "post/ap_id", title: "post/name", text: "post/body;post/url", date: "post/published", note: "{community/title}, {counts/comments} comments" },
+    Donor { name: "mastodon", label: "Mastodon", bang: "mas", category: .Social, group: "mastodon", weight: 5, gap_ms: 1000, url: "https://mastodon.social/api/v2/search?q={q}&resolve=false&type=accounts&limit=20", pages: false, list: "accounts", link: "url;uri", title: "display_name;username", text: "note", thumb: "avatar_static;avatar", note: "{followers_count} followers" },
+]
+
+/// The row called `name`, or whose bang it is.
+pub fn donor_at(name: str) -> Option<u64> {
+    let want = std.text.ascii_lower_str(name.trim())
+    for i in 0..DONORS.len() {
+        if DONORS[i].name == want || DONORS[i].bang == want { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether row `i` can answer `ask` at all: right page, right date filter.
+pub fn can_answer(i: u64, ask: Ask) -> bool {
+    if ask.page > 1 && !DONORS[i].pages { return false }
+    match ask.since {
+        .Any => true
+        .Day => !DONORS[i].since[0].is_empty()
+        .Week => !DONORS[i].since[1].is_empty()
+        .Month => !DONORS[i].since[2].is_empty()
+        .Year => !DONORS[i].since[3].is_empty()
+    }
+}
+
+/// The engine's own front page.
+pub fn Donor.home(d: Donor) -> str {
+    match d.group {
+        "google" => "https://www.google.com/"
+        "brave" => "https://search.brave.com/"
+        "duckduckgo" => "https://duckduckgo.com/"
+        "bing" => "https://www.bing.com/"
+        "yahoo" => "https://search.yahoo.com/"
+        "gmx" => "https://search.gmx.com/"
+        "privacywall" => "https://www.privacywall.org/"
+        "keenable" => "https://keenable.ai/"
+        "yep" => "https://yep.com/"
+        "marginalia" => "https://marginalia-search.com/"
+        "mwmbl" => "https://mwmbl.org/"
+        "youtube" => "https://www.youtube.com/"
+        "bandcamp" => "https://bandcamp.com/"
+        "arxiv" => "https://arxiv.org/"
+        "wikimedia" => if d.name == "wikipedia" { "https://www.wikipedia.org/" } else { "https://commons.wikimedia.org/" }
+        "openverse" => "https://openverse.org/"
+        "dailymotion" => "https://www.dailymotion.com/"
+        "github" => "https://github.com/"
+        "stackexchange" => "https://stackoverflow.com/"
+        "algolia" => "https://news.ycombinator.com/"
+        "npm" => "https://www.npmjs.com/"
+        "openalex" => "https://openalex.org/"
+        "europepmc" => "https://europepmc.org/"
+        "crossref" => "https://www.crossref.org/"
+        "deezer" => "https://www.deezer.com/"
+        "itunes" => "https://music.apple.com/"
+        "openstreetmap" => "https://www.openstreetmap.org/"
+        "archive" => if d.name == "openlibrary" { "https://openlibrary.org/" } else { "https://archive.org/" }
+        _ => {
+            let mark = (d.url.find("://") ?? { return "#" }) + 3
+            let slash = d.url.find_from("/", mark) ?? d.url.len()
+            "${autopsy.net.cut(d.url, 0, slash)}/"
+        }
+    }
+}

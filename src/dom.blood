@@ -1,0 +1,478 @@
+/// A small, forgiving HTML reader. It keeps byte offsets into the page instead of copying it, and
+/// lists nodes in document order, so the descendants of node `i` are exactly `i + 1 .. end`.
+///
+/// Pages come from strangers: nothing here may trap, whatever the bytes are.
+namespace autopsy.dom
+
+@derive(Copy)
+priv struct Node {
+    /// Text nodes have an empty name.
+    name_at: u32
+    name_end: u32
+    /// Attributes of an element, or the characters of a text node.
+    at: u32
+    to: u32
+    parent: u32
+    end: u32
+    /// Script, style and other content a reader never sees.
+    hidden: bool
+}
+
+pub struct Dom {
+    priv src: Vec<u8>
+    priv nodes: Vec<Node>
+}
+
+priv const NONE: u32 = 0xffff_ffff
+priv const MAX_NODES: u64 = 200_000
+priv const MAX_DEPTH: u64 = 400
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == '\r' || b == 12 }
+
+priv fn is_name_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == ':' || b == '_'
+}
+
+priv fn name_is(src: [u8], at: u64, to: u64, name: str) -> bool {
+    to >= at && to <= src.len() && to - at == name.len() && std.bytes.eq_ignore_ascii_case(src, at, to, name)
+}
+
+pub fn same_bytes(a: [u8], b: [u8]) -> bool { a == b }
+
+priv fn name_in(src: [u8], at: u64, to: u64, names: [str]) -> bool {
+    for n in names { if name_is(src, at, to, n) { return true } }
+    false
+}
+
+priv const VOID: [str; 14] = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"]
+priv const RAW: [str; 6] = ["script", "style", "textarea", "title", "noembed", "iframe"]
+priv const HIDDEN: [str; 5] = ["script", "style", "template", "noscript", "svg"]
+priv const ENDS_P: [str; 22] = ["p", "div", "ul", "ol", "li", "table", "section", "article", "h1", "h2", "h3", "h4", "h5", "h6", "header", "footer", "form", "pre", "nav", "main", "aside", "blockquote"]
+
+/// Reads `page`. A page with an absurd number of tags is read up to a limit.
+pub fn parse(move page: Vec<u8>) -> Dom {
+    let nodes: Vec<Node> = Vec.with_capacity(std.num.min(page.len() / 40 + 16, 20_000))
+    if page.len() >= 0xffff_0000 { return Dom { src: [], nodes: [] } }
+    let src: [u8] = page.view_of()
+    let n = src.len()
+    // Node 0 is the document itself.
+    nodes.push(Node { name_at: 0, name_end: 0, at: 0, to: 0, parent: NONE, end: 0, hidden: false })
+    let open: Vec<u32> = [0]
+    let i: u64 = 0
+    while i < n && nodes.len() < MAX_NODES {
+        let lt = std.bytes.find_byte(src, i, n, '<')
+        if lt > i { push_text(mut nodes, open, i, lt) }
+        if lt + 1 >= n { break }
+        let c = src[lt + 1]
+        if c == '!' || c == '?' {
+            i = skip_markup(src, lt)
+            continue
+        }
+        if c == '/' {
+            let a = lt + 2
+            let b = a
+            while b < n && is_name_byte(src[b]) { b += 1 }
+            let gt = std.bytes.find_byte(src, b, n, '>')
+            if b > a { close_tag(src, a, b, mut nodes, mut open) }
+            i = std.num.min(gt + 1, n)
+            continue
+        }
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+            push_text(mut nodes, open, lt, lt + 1)
+            i = lt + 1
+            continue
+        }
+        let a = lt + 1
+        let b = a
+        while b < n && is_name_byte(src[b]) { b += 1 }
+        let gt = tag_end(src, b)
+        let own_end = gt > b && src[gt - 1] == '/'
+        imply_end(src, a, b, mut nodes, mut open)
+        let up = open[open.len() - 1]
+        let hidden = nodes[up.to_u64()].hidden || name_in(src, a, b, HIDDEN)
+        let me = nodes.len().to_u32()
+        nodes.push(Node { name_at: a.to_u32(), name_end: b.to_u32(), at: b.to_u32(), to: gt.to_u32(), parent: up, end: me + 1, hidden })
+        i = std.num.min(gt + 1, n)
+        if name_in(src, a, b, RAW) && !own_end {
+            let stop = raw_end(src, i, a, b)
+            if stop > i { push_text_in(mut nodes, me, i, stop, hidden) }
+            nodes[me.to_u64()].end = nodes.len().to_u32()
+            i = std.num.min(std.bytes.find_byte(src, stop, n, '>') + 1, n)
+            continue
+        }
+        if !own_end && !name_in(src, a, b, VOID) && open.len() < MAX_DEPTH { open.push(me) }
+    }
+    let total = nodes.len().to_u32()
+    for id in open { nodes[id.to_u64()].end = total }
+    Dom { src: page, nodes }
+}
+
+priv fn push_text(mut nodes: Vec<Node>, open: Vec<u32>, at: u64, to: u64) {
+    let up = open[open.len() - 1]
+    let hidden = nodes[up.to_u64()].hidden
+    push_text_in(mut nodes, up, at, to, hidden)
+}
+
+priv fn push_text_in(mut nodes: Vec<Node>, parent: u32, at: u64, to: u64, hidden: bool) {
+    let me = nodes.len().to_u32()
+    nodes.push(Node { name_at: 0, name_end: 0, at: at.to_u32(), to: to.to_u32(), parent, end: me + 1, hidden })
+}
+
+/// The end of a comment, doctype or processing instruction that starts at `lt`.
+priv fn skip_markup(src: [u8], lt: u64) -> u64 {
+    let n = src.len()
+    if lt + 4 <= n && src[lt + 2] == '-' && src[lt + 3] == '-' {
+        let end = std.bytes.find(src, lt + 4, n, b"-->")
+        return std.num.min(end + 3, n)
+    }
+    std.num.min(std.bytes.find_byte(src, lt, n, '>') + 1, n)
+}
+
+/// The `>` that ends the tag whose attributes start at `from`, minding quotes.
+priv fn tag_end(src: [u8], from: u64) -> u64 {
+    let n = src.len()
+    let i = from
+    let quote: u8 = 0
+    let after_eq = false
+    while i < n {
+        let c = src[i]
+        if quote != 0 {
+            if c == quote { quote = 0 }
+        } else if c == '>' {
+            return i
+        } else if (c == '"' || c == '\'') && after_eq {
+            quote = c
+        }
+        if !is_space(c) { after_eq = c == '=' }
+        i += 1
+    }
+    n
+}
+
+priv fn raw_end(src: [u8], from: u64, a: u64, b: u64) -> u64 {
+    let n = src.len()
+    let i = from
+    while i < n {
+        let lt = std.bytes.find(src, i, n, b"</")
+        if lt >= n { return n }
+        let k = lt + 2
+        let same = k + (b - a) <= n
+        if same {
+            for j in 0..b - a {
+                if std.text.ascii_lower(src[k + j]) != std.text.ascii_lower(src[a + j]) { same = false; break }
+            }
+        }
+        if same { return lt }
+        i = lt + 2
+    }
+    n
+}
+
+priv fn pop_to(depth: u64, mut nodes: Vec<Node>, mut open: Vec<u32>) {
+    let total = nodes.len().to_u32()
+    while open.len() > std.num.max(depth, 1) {
+        let id = open[open.len() - 1]
+        nodes[id.to_u64()].end = total
+        open.truncate(open.len() - 1)
+    }
+}
+
+priv fn close_tag(src: [u8], a: u64, b: u64, mut nodes: Vec<Node>, mut open: Vec<u32>) {
+    let d = open.len()
+    while d > 1 {
+        d -= 1
+        let node = nodes[open[d].to_u64()]
+        let (x, y): (u64, u64) = (node.name_at.to_u64(), node.name_end.to_u64())
+        if y - x == b - a {
+            let same = true
+            for j in 0..b - a {
+                if std.text.ascii_lower(src[x + j]) != std.text.ascii_lower(src[a + j]) { same = false; break }
+            }
+            if same {
+                pop_to(d, mut nodes, mut open)
+                return
+            }
+        }
+    }
+}
+
+/// Closes elements whose end tag HTML lets authors leave out.
+priv fn imply_end(src: [u8], a: u64, b: u64, mut nodes: Vec<Node>, mut open: Vec<u32>) {
+    let top = nodes[open[open.len() - 1].to_u64()]
+    let (x, y): (u64, u64) = (top.name_at.to_u64(), top.name_end.to_u64())
+    let closes = if name_is(src, x, y, "p") {
+        name_in(src, a, b, ENDS_P)
+    } else if name_is(src, x, y, "li") {
+        name_is(src, a, b, "li")
+    } else if name_is(src, x, y, "option") {
+        name_in(src, a, b, ["option", "optgroup"])
+    } else if name_is(src, x, y, "dt") || name_is(src, x, y, "dd") {
+        name_in(src, a, b, ["dt", "dd"])
+    } else if name_is(src, x, y, "td") || name_is(src, x, y, "th") {
+        name_in(src, a, b, ["td", "th", "tr"])
+    } else {
+        name_is(src, x, y, "tr") && name_is(src, a, b, "tr")
+    }
+    if closes { pop_to(open.len() - 1, mut nodes, mut open) }
+}
+
+pub fn Dom.len(d: Dom) -> u64 { d.nodes.len() }
+
+/// One past the last descendant of `i`.
+pub fn Dom.end(d: Dom, i: u64) -> u64 { if i < d.nodes.len() { d.nodes[i].end.to_u64() } else { d.nodes.len() } }
+
+pub fn Dom.parent(d: Dom, i: u64) -> Option<u64> {
+    if i >= d.nodes.len() || d.nodes[i].parent == NONE { .None } else { .Some(d.nodes[i].parent.to_u64()) }
+}
+
+pub fn Dom.is_tag(d: Dom, i: u64, tag: str) -> bool {
+    if i >= d.nodes.len() { return false }
+    let node = d.nodes[i]
+    name_is(d.src.view_of(), node.name_at.to_u64(), node.name_end.to_u64(), tag)
+}
+
+/// The decoded value of attribute `name` on node `i`, or `.None` when it has none.
+pub fn Dom.attr(d: Dom, i: u64, name: str) -> Option<str> {
+    let .Some((a, b)) = attr_span(d, i, name) else { return .None }
+    .Some(decode_entities(std.text.from_utf8_lossy(d.src.view_of()[a..b])))
+}
+
+priv fn attr_span(d: Dom, i: u64, name: str) -> Option<(u64, u64)> {
+    if i >= d.nodes.len() { return .None }
+    let node = d.nodes[i]
+    if node.name_end == node.name_at { return .None }
+    let src: [u8] = d.src.view_of()
+    let k = node.at.to_u64()
+    let end = std.num.min(node.to.to_u64(), src.len())
+    while k < end {
+        while k < end && (is_space(src[k]) || src[k] == '/') { k += 1 }
+        let a = k
+        while k < end && !is_space(src[k]) && src[k] != '=' && src[k] != '/' { k += 1 }
+        let b = k
+        if b == a { k += 1; continue }
+        while k < end && is_space(src[k]) { k += 1 }
+        let v: (u64, u64) = (b, b)
+        if k < end && src[k] == '=' {
+            k += 1
+            while k < end && is_space(src[k]) { k += 1 }
+            if k < end && (src[k] == '"' || src[k] == '\'') {
+                let q = src[k]
+                let close = std.bytes.find_byte(src, k + 1, end, q)
+                v = (k + 1, close)
+                k = close + 1
+            } else {
+                let from = k
+                while k < end && !is_space(src[k]) { k += 1 }
+                v = (from, k)
+            }
+        }
+        if name_is(src, a, b, name) { return .Some(v) }
+    }
+    .None
+}
+
+/// Whether one of the space-separated classes of node `i` is exactly `class`.
+pub fn Dom.has_class(d: Dom, i: u64, class: str) -> bool {
+    let .Some((a, b)) = attr_span(d, i, "class") else { return false }
+    let src: [u8] = d.src.view_of()
+    let k = a
+    while k < b {
+        while k < b && is_space(src[k]) { k += 1 }
+        let from = k
+        while k < b && !is_space(src[k]) { k += 1 }
+        if k - from == class.len() && k > from && same_bytes(src[from..k], class) { return true }
+    }
+    false
+}
+
+/// Whether the raw class attribute of node `i` contains `part` anywhere.
+pub fn Dom.class_has(d: Dom, i: u64, part: str) -> bool {
+    let .Some((a, b)) = attr_span(d, i, "class") else { return false }
+    std.bytes.find(d.src.view_of(), a, b, part) < b
+}
+
+/// The first descendant of `of` that is `tag` (any element when `""`) and, unless `""`, has `class`.
+pub fn Dom.first(d: Dom, of: u64, tag: str, class: str) -> Option<u64> { d.next(of + 1, d.end(of), tag, class) }
+
+/// The first node in `from .. to` that is `tag` and has `class`.
+pub fn Dom.next(d: Dom, from: u64, to: u64, tag: str, class: str) -> Option<u64> {
+    let stop = std.num.min(to, d.nodes.len())
+    let i = from
+    while i < stop {
+        let node = d.nodes[i]
+        if node.name_end != node.name_at && (tag.is_empty() || d.is_tag(i, tag)) && (class.is_empty() || d.has_class(i, class)) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Every descendant of `of` that is `tag` and has `class`, outermost only.
+pub fn Dom.all(d: Dom, of: u64, tag: str, class: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at = of + 1
+    let stop = d.end(of)
+    while d.next(at, stop, tag, class) is .Some(i) {
+        out.push(i)
+        at = d.end(i)
+    }
+    out
+}
+
+/// The readable text under `i`, entities decoded and white space collapsed.
+pub fn Dom.text(d: Dom, i: u64) -> str {
+    let raw = std.bytes.Bytes.new()
+    let k = i
+    let stop = std.num.min(d.end(i), d.nodes.len())
+    while k < stop {
+        let node = d.nodes[k]
+        if node.name_end == node.name_at {
+            if !node.hidden { raw.push_bytes(d.src.view_of()[node.at.to_u64()..node.to.to_u64()]) }
+        } else if !d.is_inline(k) {
+            raw.push_byte(' ')
+        }
+        k += 1
+    }
+    squeeze(decode_entities(std.text.from_utf8_lossy(raw.view_of())))
+}
+
+priv const INLINE: [str; 16] = ["a", "b", "strong", "i", "em", "span", "mark", "u", "small", "sub", "sup", "code", "font", "wbr", "bdi", "abbr"]
+
+pub fn Dom.is_text(d: Dom, i: u64) -> bool { i > 0 && i < d.nodes.len() && d.nodes[i].name_end == d.nodes[i].name_at }
+
+/// The decoded characters of text node `i`, line breaks flattened, or `""` for hidden text.
+pub fn Dom.raw_text(d: Dom, i: u64) -> str {
+    if !d.is_text(i) || d.nodes[i].hidden { return "" }
+    decode_entities(std.text.from_utf8_lossy(d.src.view_of()[d.nodes[i].at.to_u64()..d.nodes[i].to.to_u64()])).replace("\n", " ").replace("\r", " ")
+}
+
+pub fn Dom.is_inline(d: Dom, i: u64) -> bool {
+    let node = d.nodes[i]
+    name_in(d.src.view_of(), node.name_at.to_u64(), node.name_end.to_u64(), INLINE)
+}
+
+/// Collapses runs of white space to one space and trims the ends.
+pub fn squeeze(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    let gap = false
+    let i: u64 = 0
+    while i < bs.len() {
+        let c = bs[i]
+        // U+00A0, U+200B and U+FEFF read as spaces or nothing.
+        if is_space(c) {
+            gap = true
+            i += 1
+            continue
+        }
+        if c == 0xc2 && i + 1 < bs.len() && bs[i + 1] == 0xa0 {
+            gap = true
+            i += 2
+            continue
+        }
+        if c == 0xe2 && i + 2 < bs.len() && bs[i + 1] == 0x80 && bs[i + 2] == 0x8b {
+            i += 3
+            continue
+        }
+        if gap && !out.is_empty() { out.push_byte(' ') }
+        gap = false
+        out.push_byte(c)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// `s` without tags, decoded and squeezed. For the HTML snippets JSON engines return.
+pub fn strip(s: str) -> str {
+    if !s.contains("<") && !s.contains("&") { return squeeze(s) }
+    let d = parse(std.bytes.of_str(s))
+    d.text(0)
+}
+
+priv const NAMED: [(str, u32); 96] = [
+    ("amp", 38), ("lt", 60), ("gt", 62), ("quot", 34), ("apos", 39), ("nbsp", 160), ("copy", 169), ("reg", 174),
+    ("trade", 8482), ("hellip", 8230), ("mdash", 8212), ("ndash", 8211), ("lsquo", 8216), ("rsquo", 8217),
+    ("ldquo", 8220), ("rdquo", 8221), ("sbquo", 8218), ("bdquo", 8222), ("laquo", 171), ("raquo", 187),
+    ("lsaquo", 8249), ("rsaquo", 8250), ("bull", 8226), ("middot", 183), ("sdot", 8901), ("deg", 176), ("times", 215),
+    ("divide", 247), ("plusmn", 177), ("frac12", 189), ("frac14", 188), ("frac34", 190), ("sup1", 185), ("sup2", 178),
+    ("sup3", 179), ("micro", 181), ("para", 182), ("sect", 167), ("euro", 8364), ("pound", 163), ("yen", 165),
+    ("cent", 162), ("dagger", 8224), ("Dagger", 8225), ("permil", 8240), ("prime", 8242), ("minus", 8722),
+    ("larr", 8592), ("uarr", 8593), ("rarr", 8594), ("darr", 8595), ("harr", 8596), ("infin", 8734), ("ne", 8800),
+    ("le", 8804), ("ge", 8805), ("asymp", 8776), ("ensp", 8194), ("emsp", 8195), ("thinsp", 8201), ("zwnj", 8204),
+    ("zwj", 8205), ("shy", 173), ("iexcl", 161), ("iquest", 191), ("agrave", 224), ("aacute", 225), ("acirc", 226),
+    ("atilde", 227), ("auml", 228), ("aring", 229), ("aelig", 230), ("ccedil", 231), ("egrave", 232), ("eacute", 233),
+    ("ecirc", 234), ("euml", 235), ("igrave", 236), ("iacute", 237), ("icirc", 238), ("iuml", 239), ("ntilde", 241),
+    ("ograve", 242), ("oacute", 243), ("ocirc", 244), ("otilde", 245), ("ouml", 246), ("oslash", 248), ("ugrave", 249),
+    ("uacute", 250), ("ucirc", 251), ("uuml", 252), ("yacute", 253), ("szlig", 223), ("Eacute", 201), ("Uuml", 220),
+]
+
+/// Replaces character references. Unknown ones are left as they are.
+pub fn decode_entities(s: str) -> str {
+    let bs: [u8] = s
+    let n = bs.len()
+    let amp = std.bytes.find_byte(bs, 0, n, '&')
+    if amp >= n { return s.clone() }
+    let out: str = std.text.with_capacity(n)
+    let from: u64 = 0
+    while amp < n {
+        let semi = amp + 1
+        while semi < n && semi - amp <= 12 && bs[semi] != ';' && bs[semi] != '&' && !is_space(bs[semi]) { semi += 1 }
+        let hit: Option<u32> = if semi < n && bs[semi] == ';' { entity(bs[amp + 1..semi]) } else { .None }
+        match hit {
+            .Some(c) => {
+                out.push(std.text.from_utf8_lossy(bs[from..amp]))
+                push_char(mut out, c)
+                from = semi + 1
+                amp = std.bytes.find_byte(bs, from, n, '&')
+            },
+            .None => { amp = std.bytes.find_byte(bs, amp + 1, n, '&') },
+        }
+    }
+    out.push(std.text.from_utf8_lossy(bs[from..n]))
+    out
+}
+
+priv fn entity(name: [u8]) -> Option<u32> {
+    if name.len() >= 2 && name[0] == '#' {
+        let hex = name[1] == 'x' || name[1] == 'X'
+        let v: u32 = 0
+        let i: u64 = if hex { 2 } else { 1 }
+        if i >= name.len() { return .None }
+        while i < name.len() {
+            let digit: u32 = if hex {
+                (std.enc.hex_nibble(name[i]) ?? { return .None }).to_u32()
+            } else {
+                if name[i] < '0' || name[i] > '9' { return .None }
+                (name[i] - '0').to_u32()
+            }
+            v = std.num.min(v * (if hex { 16 } else { 10 }) + digit, 0x11_0000)
+            i += 1
+        }
+        return .Some(v)
+    }
+    for (key, value) in NAMED { if same_bytes(name, key) { return .Some(value) } }
+    .None
+}
+
+/// Appends the character `c`, or U+FFFD when it is not one.
+pub fn push_char(mut out: str, c: u32) {
+    let v: u32 = if c == 0 || c > 0x10_ffff || (c >= 0xd800 && c <= 0xdfff) { 0xfffd } else { c }
+    let b = std.bytes.Bytes.new()
+    if v < 0x80 {
+        b.push_byte(v.to_u8())
+    } else if v < 0x800 {
+        b.push_byte((0xc0 | (v >> 6)).to_u8())
+        b.push_byte((0x80 | (v & 0x3f)).to_u8())
+    } else if v < 0x1_0000 {
+        b.push_byte((0xe0 | (v >> 12)).to_u8())
+        b.push_byte((0x80 | ((v >> 6) & 0x3f)).to_u8())
+        b.push_byte((0x80 | (v & 0x3f)).to_u8())
+    } else {
+        b.push_byte((0xf0 | (v >> 18)).to_u8())
+        b.push_byte((0x80 | ((v >> 12) & 0x3f)).to_u8())
+        b.push_byte((0x80 | ((v >> 6) & 0x3f)).to_u8())
+        b.push_byte((0x80 | (v & 0x3f)).to_u8())
+    }
+    out.push(std.text.from_utf8_lossy(b.view_of()))
+}

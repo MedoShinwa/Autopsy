@@ -1,0 +1,475 @@
+/// The Windows app: a small window with a taskbar button, an icon by the clock, and the server
+/// running behind both. Plain Win32 calls, no C. Elsewhere every function here does nothing.
+namespace autopsy.windows
+
+/// The Win32 calls the app makes. Handles cross as plain numbers.
+@target(os: "windows")
+pub shareable extern service Win {
+    fn module(name: u64) -> u64 = "GetModuleHandleA";
+    fn thread() -> u32 = "GetCurrentThreadId";
+    fn load_icon(module: u64, id: u64, kind: u32, wide: i32, high: i32, flags: u32) -> u64 = "LoadImageA";
+    fn load_cursor(module: u64, id: u64) -> u64 = "LoadCursorA";
+    fn register_class(class: WindowClass) -> u16 = "RegisterClassExA";
+    fn create(ex: u32, @ptr class: [u16], @ptr title: [u16], style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, module: u64, extra: u64) -> u64 = "CreateWindowExW";
+    fn find(class: std.ffi.CStr, title: u64) -> u64 = "FindWindowA";
+    fn visible(window: u64) -> i32 = "IsWindowVisible";
+    fn show(window: u64, how: i32) -> i32 = "ShowWindow";
+    fn quit(code: i32) = "PostQuitMessage";
+    fn front(window: u64) -> i32 = "SetForegroundWindow";
+    fn destroy(window: u64) -> i32 = "DestroyWindow";
+    fn place(window: u64, after: u64, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32 = "SetWindowPos";
+    fn redraw(window: u64, rect: u64, erase: i32) -> i32 = "InvalidateRect";
+    fn dpi(window: u64) -> u32 = "GetDpiForWindow";
+    fn frame_for(mut rect: Rect, style: u32, menu: i32, ex: u32, dpi: u32) -> i32 = "AdjustWindowRectExForDpi";
+    fn client(window: u64, mut rect: Rect) -> i32 = "GetClientRect";
+    fn dress(window: u64, what: u32, @ptr value: [u32], size: u32) -> i32 = "DwmSetWindowAttribute";
+    fn send(window: u64, msg: u32, a: u64, b: i64) -> i64 = "SendMessageW";
+    fn post(window: u64, msg: u32, a: u64, b: i64) -> i32 = "PostMessageW";
+    fn fallback(window: u64, msg: u32, a: u64, b: i64) -> i64 = "DefWindowProcA";
+    fn next(mut msg: Message, window: u64, low: u32, high: u32) -> i32 = "GetMessageA";
+    fn is_dialog(window: u64, mut msg: Message) -> i32 = "IsDialogMessageA";
+    fn translate(msg: Message) -> i32 = "TranslateMessage";
+    fn dispatch(msg: Message) -> i64 = "DispatchMessageA";
+    fn named_message(name: std.ffi.CStr) -> u32 = "RegisterWindowMessageA";
+    fn focus(window: u64) -> u64 = "SetFocus";
+    fn text_of(window: u64, @ptr mut text: [u16], room: i32) -> i32 = "GetWindowTextW";
+    fn set_text(window: u64, @ptr text: [u16]) -> i32 = "SetWindowTextW";
+    fn timer(window: u64, id: u64, ms: u32, call: u64) -> u64 = "SetTimer";
+    fn timer_stop(window: u64, id: u64) -> i32 = "KillTimer";
+    fn id_of(window: u64) -> i32 = "GetDlgCtrlID";
+    fn stock(what: i32) -> u64 = "GetStockObject";
+    fn brush_color(dc: u64, color: u32) -> u32 = "SetDCBrushColor";
+    fn text_color(dc: u64, color: u32) -> u32 = "SetTextColor";
+    fn back_mode(dc: u64, mode: i32) -> i32 = "SetBkMode";
+    fn select(dc: u64, thing: u64) -> u64 = "SelectObject";
+    fn fill(dc: u64, rect: Rect, brush: u64) -> i32 = "FillRect";
+    fn outline(dc: u64, rect: Rect, brush: u64) -> i32 = "FrameRect";
+    fn write(dc: u64, @ptr text: [u16], len: i32, mut rect: Rect, how: u32) -> i32 = "DrawTextW";
+    fn font(h: i32, w: i32, esc: i32, orient: i32, weight: i32, italic: u32, under: u32, strike: u32, charset: u32, out: u32, clip: u32, quality: u32, pitch: u32, @ptr face: [u16]) -> u64 = "CreateFontW";
+    fn drop_object(thing: u64) -> i32 = "DeleteObject";
+    fn load_font(@ptr data: [u8], size: u32, reserved: u64, mut count: u32) -> u64 = "AddFontMemResourceEx";
+    fn tray(what: u32, @ptr data: [u8]) -> i32 = "Shell_NotifyIconW";
+    fn menu() -> u64 = "CreatePopupMenu";
+    fn menu_add(menu: u64, flags: u32, id: u64, @ptr text: Option<[u16]>) -> i32 = "AppendMenuW";
+    fn menu_default(menu: u64, id: u32, by_place: u32) -> i32 = "SetMenuDefaultItem";
+    fn menu_run(menu: u64, flags: u32, x: i32, y: i32, reserved: i32, window: u64, rect: u64) -> i32 = "TrackPopupMenu";
+    fn menu_end() -> i32 = "EndMenu";
+    fn menu_drop(menu: u64) -> i32 = "DestroyMenu";
+    fn pointer(mut at: Point) -> i32 = "GetCursorPos";
+    fn message_box(window: u64, @ptr text: [u16], @ptr title: [u16], kind: u32) -> i32 = "MessageBoxW";
+    fn open(window: u64, @ptr verb: Option<[u16]>, @ptr file: [u16], @ptr args: Option<[u16]>, folder: u64, how: i32) -> u64 = "ShellExecuteW";
+    fn clip_open(window: u64) -> i32 = "OpenClipboard";
+    fn clip_empty() -> i32 = "EmptyClipboard";
+    fn clip_set(kind: u32, memory: u64) -> u64 = "SetClipboardData";
+    fn clip_close() -> i32 = "CloseClipboard";
+    fn memory(flags: u32, size: u64) -> u64 = "GlobalAlloc";
+    fn memory_lock(memory: u64) -> u64 = "GlobalLock";
+    fn memory_unlock(memory: u64) -> i32 = "GlobalUnlock";
+    fn copy_text(to: u64, @ptr text: [u16]) -> u64 = "lstrcpyW";
+}
+
+@target(os: "windows")
+pub shareable extern service Own {
+    @c_symbol("autopsy_window")
+    fn window_proc() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>;
+}
+
+@derive(Copy) @repr(C)
+pub struct Rect { left: i32 = 0, top: i32 = 0, right: i32 = 0, bottom: i32 = 0 }
+
+@derive(Copy) @repr(C)
+pub struct Point { x: i32 = 0, y: i32 = 0 }
+
+@derive(Copy) @repr(C)
+pub struct Message { window: u64 = 0, msg: u32 = 0, a: u64 = 0, b: i64 = 0, time: u32 = 0, x: i32 = 0, y: i32 = 0 }
+
+@derive(Copy) @repr(C)
+pub struct WindowClass {
+    size: u32 = 80
+    style: u32 = 0
+    proc: u64 = 0
+    class_extra: i32 = 0
+    window_extra: i32 = 0
+    module: u64 = 0
+    icon: u64 = 0
+    cursor: u64 = 0
+    brush: u64 = 0
+    menu: u64 = 0
+    name: u64 = 0
+    small_icon: u64 = 0
+}
+
+/// What Windows hands over when a button needs painting.
+@derive(Copy) @repr(C)
+priv struct DrawItem { kind: u32, id: u32, item: u32, action: u32, state: u32, window: u64, dc: u64, rect: Rect, data: u64 }
+
+// Messages the window sends itself, so all the thinking happens in the message loop.
+priv const DO: u32 = 0x8001
+priv const FROM_TRAY: u32 = 0x8002
+priv const SHOW: u32 = 0x8003
+priv const MENU: u32 = 0x8004
+priv const BACK: u32 = 0x8005
+priv const TRAY_AGAIN: u32 = 0x8007
+priv const ENDED: u32 = 0x8008
+
+// Buttons and menu lines. 1 and 2 are what Enter and Escape send.
+priv const OPEN: u32 = 1
+priv const HIDE: u32 = 2
+priv const COPY: u32 = 3
+priv const QUIT: u32 = 4
+priv const EDIT: u32 = 5
+priv const WINDOW: u32 = 6
+priv const NAME: u32 = 10
+priv const RUNNING: u32 = 11
+priv const FOR_AI: u32 = 12
+priv const NOTE: u32 = 13
+
+/// How a window is shown minimized, without taking the focus from the browser.
+priv const IN_TASKBAR: i32 = 7
+
+// Timers.
+priv const COPIED: u64 = 1
+priv const NEW_DPI: u64 = 2
+
+/// Where the copy button stands among the parts, and what it says.
+priv const COPY_PART: u64 = 5
+priv const COPY_TEXT: str = "Copy MCP address"
+
+priv const STYLE: u32 = 0x02CA0000
+priv const WIDE: i32 = 460
+priv const HIGH: i32 = 316
+priv const PLASMA_HIGH: i32 = 112
+
+/// The letters of the name in Grenze Gotisch (SIL Open Font License).
+priv const FONT: str = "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"
+
+/// Whether this is the app, not the command line program: they are one file with one bit apart.
+pub fn is_app() -> bool needs { Win, std.Unsafe } {
+    if std.os.target_os() != 2u8 { return false }
+    // The PE header says which of the two Windows should start us as.
+    let base = Win.module(0)
+    let header = std.ffi.Ptr.from_raw<u32>(base + 0x3C).read()
+    std.ffi.Ptr.from_raw<u16>(base + header.to_u64() + 0x5C).read() == 2
+}
+
+/// Opens a web address or a file the way a double click would.
+pub fn open(what: str) needs { Win } {
+    if std.os.target_os() == 2u8 {
+        let _ = Win.open(0, .None, wide(what), .None, 0, 1)
+    }
+}
+
+/// Tells about a problem when there is no terminal to print it in.
+pub fn complain(text: str, window: u64 = 0) needs { Win } {
+    if std.os.target_os() == 2u8 {
+        let _ = Win.message_box(window, wide(text), wide("Autopsy"), 0x10030)
+    }
+}
+
+/// Puts the Autopsy that is already running back in the taskbar, if its window was closed.
+pub fn wake_other() needs { Win } {
+    if std.os.target_os() == 2u8 {
+        let w = Win.find(c"AutopsyWindow", 0)
+        if w != 0 { let _ = Win.post(w, BACK, 0, 0) }
+    }
+}
+
+/// Tells the window that the server has ended.
+pub fn ended(window: u64) needs { Win } {
+    if std.os.target_os() == 2u8 { let _ = Win.post(window, ENDED, 0, 0) }
+}
+
+/// What the window says.
+pub struct Face {
+    url: str
+    config: str
+    shared: bool
+}
+
+pub struct Shell {
+    pub window: u64 = 0
+    parts: Vec<Part> = []
+    fonts: Vec<u64> = []
+    icon: u64 = 0
+}
+
+@derive(Copy)
+priv struct Part { window: u64, font: u64, rect: Rect }
+
+/// Makes the window and the icon by the clock. Unless `open`, the window waits in the taskbar.
+pub fn shell(face: Face, open: bool) -> Shell needs { Win, Own } {
+    let s = Shell {}
+    if std.os.target_os() != 2u8 { return s }
+    let module = Win.module(0)
+    s.icon = Win.load_icon(module, 1, 1, 0, 0, 0x40)
+    if s.icon == 0 { s.icon = Win.load_icon(0, 32512, 1, 0, 0, 0x8040) }
+    let _ = Win.register_class(WindowClass {
+        proc: Own.window_proc().raw(), module, icon: s.icon, cursor: Win.load_cursor(0, 32512), name: c"AutopsyWindow".as_ptr(),
+    })
+    let data = std.enc.base64_decode_vec(std.bytes.of_str(FONT), std.enc.Base64.Standard) ?? []
+    let count: u32 = 0
+    if data.len() > 0 { let _ = Win.load_font(data, data.len().to_u32(), 0, mut count) }
+    // 0x80000000: Windows picks the place.
+    let any: i32 = -2147483648
+    s.window = Win.create(0, wide("AutopsyWindow"), wide("Autopsy"), STYLE, any, any, WIDE, HIGH, 0, 0, module, 0)
+    if s.window == 0 { return s }
+    // A title bar in the colour of the window (Windows 11; older versions ignore it).
+    let _ = Win.dress(s.window, 35, [color(0xe0a840)], 4)
+    let _ = Win.dress(s.window, 36, [color(0x2a0508)], 4)
+    let note: str = if face.shared { "Every device on your network can use it. Close this window and Autopsy keeps running, with its icon next to the clock." } else { "Close this window and Autopsy keeps running, with its icon next to the clock." }
+    s.add("STATIC", "Autopsy", NAME, 0, Rect { left: 28, top: 6, right: 432, bottom: 108 }, 0)
+    s.add("STATIC", "Search: ${face.url}", RUNNING, 0, Rect { left: 28, top: 138, right: 432, bottom: 160 }, 1)
+    s.add("STATIC", "AI programs (MCP): ${face.url}/mcp", FOR_AI, 0, Rect { left: 28, top: 162, right: 432, bottom: 184 }, 1)
+    s.add("STATIC", note, NOTE, 0, Rect { left: 28, top: 194, right: 432, bottom: 236 }, 2)
+    s.add("BUTTON", "Open Autopsy", OPEN, 0x1000B, Rect { left: 28, top: 254, right: 168, bottom: 290 }, 1)
+    s.add("BUTTON", COPY_TEXT, COPY, 0x1000B, Rect { left: 178, top: 254, right: 328, bottom: 290 }, 1)
+    s.add("BUTTON", "Quit", QUIT, 0x1000B, Rect { left: 338, top: 254, right: 432, bottom: 290 }, 1)
+    s.lay_out(Win.dpi(s.window))
+    let _ = Win.tray(0, tray_data(s.window, s.icon, face.url))
+    if open {
+        let _ = Win.show(s.window, 1)
+        let _ = Win.focus(s.parts[4].window)
+    } else {
+        let _ = Win.show(s.window, IN_TASKBAR)
+    }
+    s
+}
+
+priv fn Shell.add(mut s: Shell, class: str, text: str, id: u32, style: u32, rect: Rect, font: u64) needs { Win } {
+    let w = Win.create(0, wide(class), wide(text), 0x50000000 | style, 0, 0, 0, 0, s.window, id.to_u64(), Win.module(0), 0)
+    s.parts.push(Part { window: w, font, rect })
+}
+
+/// Sizes everything for the screen the window is on.
+priv fn Shell.lay_out(mut s: Shell, dpi: u32) needs { Win } {
+    let old = move s.fonts
+    s.fonts = [
+        Win.font(0 - scaled(60, dpi), 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 5, 0, wide("Autopsy Mark")),
+        Win.font(0 - scaled(15, dpi), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI")),
+        Win.font(0 - scaled(13, dpi), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI")),
+    ]
+    let frame = Rect { right: scaled(WIDE, dpi), bottom: scaled(HIGH, dpi) }
+    let _ = Win.frame_for(mut frame, STYLE, 0, 0, dpi)
+    let _ = Win.place(s.window, 0, 0, 0, frame.right - frame.left, frame.bottom - frame.top, 0x16)
+    for i in 0..s.parts.len() {
+        let p = s.parts[i]
+        let x = scaled(p.rect.left, dpi)
+        let y = scaled(p.rect.top, dpi)
+        let _ = Win.place(p.window, 0, x, y, scaled(p.rect.right, dpi) - x, scaled(p.rect.bottom, dpi) - y, 0x14)
+        let _ = Win.send(p.window, 0x30, s.fonts[p.font], 1)
+    }
+    let _ = Win.redraw(s.window, 0, 1)
+    for f in old { let _ = Win.drop_object(f) }
+}
+
+/// Waits for clicks until the app should end.
+pub fn Shell.run(mut s: Shell, face: Face) needs { Win } {
+    if std.os.target_os() == 2u8 {
+        let msg = Message {}
+        while Win.next(mut msg, 0, 0, 0) > 0 {
+            if msg.window == s.window && msg.msg == 0x113 {
+                let _ = Win.timer_stop(s.window, msg.a)
+                if msg.a == NEW_DPI { s.lay_out(Win.dpi(s.window)) } else { let _ = Win.set_text(s.parts[COPY_PART].window, wide(COPY_TEXT)) }
+                continue
+            }
+            if msg.window == s.window && msg.msg > 0x8000 && msg.msg < 0x8010 {
+                if s.handle(msg, face) { break }
+                continue
+            }
+            // Enter presses the button that has the focus.
+            if msg.msg == 0x100 && msg.a == 13 && msg.window != s.window { let _ = Win.send(msg.window, 0xF5, 0, 0); continue }
+            if Win.is_dialog(s.window, mut msg) != 0 { continue }
+            let _ = Win.translate(msg)
+            let _ = Win.dispatch(msg)
+        }
+    }
+}
+
+/// Takes the icon and the window away.
+pub fn Shell.close(mut s: Shell) needs { Win } {
+    if std.os.target_os() == 2u8 {
+        let _ = Win.tray(2, tray_data(s.window, s.icon, ""))
+        let _ = Win.destroy(s.window)
+        for f in s.fonts { let _ = Win.drop_object(f) }
+    }
+    s.fonts = []
+}
+
+/// Answers true when the app should end.
+priv fn Shell.handle(mut s: Shell, msg: Message, face: Face) -> bool needs { Win } {
+    match msg.msg {
+        DO => return s.act(msg.a.to_u32(), face)
+        SHOW => { let _ = s.act(WINDOW, face) }
+        TRAY_AGAIN => { let _ = Win.tray(0, tray_data(s.window, s.icon, face.url)) }
+        BACK => { if Win.visible(s.window) == 0 { let _ = Win.show(s.window, IN_TASKBAR) } }
+        MENU => return s.menu(face)
+        ENDED => return true
+        _ => ()
+    }
+    false
+}
+
+priv fn Shell.act(mut s: Shell, what: u32, face: Face) -> bool needs { Win } {
+    match what {
+        OPEN => { let _ = Win.open(s.window, .None, wide(face.url), .None, 0, 1) }
+        COPY => {
+            let done = s.put_on_clipboard("${face.url}/mcp")
+            let _ = Win.set_text(s.parts[COPY_PART].window, wide(if done { "Copied" } else { "Could not copy" }))
+            let _ = Win.timer(s.window, COPIED, 1600, 0)
+        },
+        EDIT => { let _ = Win.open(s.window, .None, wide("notepad.exe"), .Some(wide("\"${face.config}\"")), 0, 1) }
+        HIDE => { let _ = Win.show(s.window, 0) }
+        WINDOW => { let _ = Win.show(s.window, 9); let _ = Win.front(s.window) }
+        QUIT => return true
+        _ => ()
+    }
+    false
+}
+
+priv fn Shell.menu(mut s: Shell, face: Face) -> bool needs { Win } {
+    let m = Win.menu()
+    let lines: Vec<(u32, str)> = [(OPEN, "Open Autopsy"), (WINDOW, "Show window"), (COPY, "Copy MCP address"), (EDIT, "Edit settings file"), (0, ""), (QUIT, "Quit")]
+    for (id, text) in lines {
+        let _ = if id == 0 { Win.menu_add(m, 0x800, 0, .None) } else { Win.menu_add(m, 0, id.to_u64(), .Some(wide(text))) }
+    }
+    let _ = Win.menu_default(m, OPEN, 0)
+    let at = Point {}
+    let _ = Win.pointer(mut at)
+    // Without this the menu would stay open when people click elsewhere.
+    let _ = Win.front(s.window)
+    let picked = Win.menu_run(m, 0x182, at.x, at.y, 0, s.window, 0)
+    let _ = Win.menu_drop(m)
+    if picked <= 0 { return false }
+    s.act(picked.to_u32(), face)
+}
+
+priv fn Shell.put_on_clipboard(s: Shell, text: str) -> bool needs { Win } {
+    if Win.clip_open(s.window) == 0 { return false }
+    let done = false
+    let units = wide(text)
+    let _ = Win.clip_empty()
+    let memory = Win.memory(2, units.len() * 2)
+    if memory != 0 {
+        let at = Win.memory_lock(memory)
+        if at != 0 { let _ = Win.copy_text(at, units) }
+        let _ = Win.memory_unlock(memory)
+        done = Win.clip_set(13, memory) != 0
+    }
+    let _ = Win.clip_close()
+    done
+}
+
+/// Windows calls this. It paints, and passes everything else on to the message loop.
+@target(os: "windows") @c_fn("autopsy_window")
+priv fn window_proc(window: u64, msg: u32, a: u64, b: i64) -> i64 {
+    provide { Win, std.Unsafe } { on_message(window, msg, a, b) }
+}
+
+priv fn on_message(window: u64, msg: u32, a: u64, b: i64) -> i64 needs { Win, std.Unsafe } {
+    match msg {
+        0x10 => { let _ = Win.post(window, DO, HIDE.to_u64(), 0); 0 }
+        0x111 => { if a >> 16 <= 1 { let _ = Win.post(window, DO, a & 0xFFFF, 0) }; 0 }
+        FROM_TRAY => {
+            match b & 0xFFFF {
+                0x202 => { let _ = Win.post(window, SHOW, 0, 0) }
+                0x203 => { let _ = Win.post(window, DO, OPEN.to_u64(), 0) }
+                0x205 => { let _ = Win.post(window, MENU, 0, 0) }
+                _ => ()
+            }
+            0
+        },
+        // Reaches here only while a menu or message box runs its own loop.
+        ENDED => { let _ = Win.menu_end(); Win.quit(0); 0 }
+        0x14 => {
+            // A spun blood sample: plasma on top, a pale line, the cells below.
+            let r = Rect {}
+            let _ = Win.client(window, mut r)
+            let plasma = r.bottom * PLASMA_HIGH / HIGH
+            let line = std.num.max(plasma * 5 / PLASMA_HIGH, 2)
+            paint(a, Rect { bottom: plasma, ..r }, 0xe0a840)
+            paint(a, Rect { top: plasma, bottom: plasma + line, ..r }, 0xf7e4d2)
+            paint(a, Rect { top: plasma + line, ..r }, 0x2a0508)
+            1
+        },
+        0x135 | 0x138 => {
+            let id = Win.id_of(b.to_u64())
+            let on_plasma = id == NAME.to_i32()
+            let _ = Win.back_mode(a, 1)
+            let _ = Win.text_color(a, color(if on_plasma { 0x2a0508 } else if id == NOTE.to_i32() { 0xcf9f98 } else { 0xf5e3dc }))
+            let _ = Win.brush_color(a, color(if on_plasma { 0xe0a840 } else { 0x2a0508 }))
+            Win.stock(18).to_i64()
+        },
+        0x2B => { draw_button(std.ffi.Ptr.from_raw<DrawItem>(b.to_u64()).read()); 1 }
+        0x2E0 => {
+            let r = std.ffi.Ptr.from_raw<Rect>(b.to_u64()).read()
+            let _ = Win.place(window, 0, r.left, r.top, r.right - r.left, r.bottom - r.top, 0x14)
+            // While someone drags the window, Windows runs its own loop. A timer waits until ours is back.
+            let _ = Win.timer(window, NEW_DPI, 50, 0)
+            0
+        },
+        _ => {
+            // Explorer says this after a restart, when the old icon is gone.
+            if msg >= 0xC000 && msg == Win.named_message(c"TaskbarCreated") { let _ = Win.post(window, TRAY_AGAIN, 0, 0) }
+            Win.fallback(window, msg, a, b)
+        },
+    }
+}
+
+priv fn draw_button(d: DrawItem) needs { Win } {
+    let down = d.state & 1 != 0
+    let main = d.id == OPEN
+    paint(d.dc, d.rect, if main { if down { 0xa60d22 } else { 0xd3122f } } else if down { 0x5a1a20 } else { 0x3d0a10 })
+    if !main { frame(d.dc, d.rect, 0x5a1a20) }
+    if d.state & 0x10 != 0 { frame(d.dc, d.rect, 0xf2c768) }
+    let text: Vec<u16> = [0u16 for _ in 0..64]
+    let len = Win.text_of(d.window, mut text, 64)
+    let _ = Win.select(d.dc, Win.send(d.window, 0x31, 0, 0).to_u64())
+    let _ = Win.back_mode(d.dc, 1)
+    let _ = Win.text_color(d.dc, color(if main { 0xffffff } else { 0xf5e3dc }))
+    let r = d.rect
+    let _ = Win.write(d.dc, text, len, mut r, 0x25)
+}
+
+priv fn paint(dc: u64, r: Rect, rgb: u32) needs { Win } {
+    let _ = Win.brush_color(dc, color(rgb))
+    let _ = Win.fill(dc, r, Win.stock(18))
+}
+
+priv fn frame(dc: u64, r: Rect, rgb: u32) needs { Win } {
+    let _ = Win.brush_color(dc, color(rgb))
+    let _ = Win.outline(dc, r, Win.stock(18))
+}
+
+/// Windows wants colours with red last.
+priv fn color(rgb: u32) -> u32 { (rgb & 0xFF) << 16 | (rgb & 0xFF00) | (rgb >> 16 & 0xFF) }
+
+priv fn scaled(v: i32, dpi: u32) -> i32 { v * dpi.to_i32() / 96 }
+
+/// Windows text: UTF-16 with a zero at the end.
+priv fn wide(s: str) -> Vec<u16> {
+    let out = std.utf16.utf8_to_utf16(s)
+    out.push(0)
+    out
+}
+
+/// NOTIFYICONDATAW, byte by byte: 976 bytes on 64-bit Windows.
+priv fn tray_data(window: u64, icon: u64, url: str) -> Vec<u8> {
+    let d: Vec<u8> = [0u8 for _ in 0..976]
+    number_at(mut d, 0, 976, 4)
+    number_at(mut d, 8, window, 8)
+    number_at(mut d, 16, 1, 4)
+    number_at(mut d, 20, 7, 4)
+    number_at(mut d, 24, FROM_TRAY.to_u64(), 4)
+    number_at(mut d, 32, icon, 8)
+    text_at(mut d, 40, "Autopsy, $url", 127)
+    d
+}
+
+priv fn number_at(mut d: Vec<u8>, at: u64, v: u64, bytes: u64) {
+    for i in 0..bytes { d[at + i] = (v >> (i * 8) & 0xFF).to_u8() }
+}
+
+priv fn text_at(mut d: Vec<u8>, at: u64, s: str, room: u64) {
+    let units = std.utf16.utf8_to_utf16(s)
+    for i in 0..std.num.min(units.len(), room) { number_at(mut d, at + i * 2, units[i].to_u64(), 2) }
+}

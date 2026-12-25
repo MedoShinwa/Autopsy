@@ -1,0 +1,524 @@
+/// The world: a still pool of blood in the dark, things that glow above it and below it, and one
+/// light deep down that flashes with the heart.
+namespace film
+
+@derive(Copy)
+pub struct Cam {
+    pub pos: simd<f32, 4>
+    pub right: simd<f32, 4>
+    pub up: simd<f32, 4>
+    pub ahead: simd<f32, 4>
+    pub zoom: f32
+}
+
+pub fn Cam.look(pos: simd<f32, 4>, at: simd<f32, 4>, roll: f32, fov: f32) -> Cam {
+    let ahead = unit(at - pos)
+    let side = unit(cross(ahead, vec(0.0, 1.0, 0.0)))
+    let up = cross(side, ahead)
+    let (s, c) = roll.sin_cos()
+    Cam { pos, ahead, right: times(side, c) + times(up, s), up: times(up, c) - times(side, s), zoom: 1.0 / (fov * 0.00872665).tan() }
+}
+
+/// A wave that runs outwards from where something hit the surface.
+@derive(Copy)
+pub struct Ring {
+    pub x: f32
+    pub z: f32
+    pub age: f32
+    pub power: f32
+}
+
+/// Glowing letters on a plane.
+@derive(Copy)
+pub struct Sign {
+    pub field: u64
+    pub at: simd<f32, 4>
+    pub ax: simd<f32, 4>
+    pub ay: simd<f32, 4>
+    pub size: f32
+    pub color: simd<f32, 4>
+    pub power: f32
+    pub halo: f32 = 1.0
+    pub soft: f32 = 0.0
+}
+
+/// A glowing column: filled up to `h`, or only its outline.
+@derive(Copy)
+pub struct Tube {
+    pub at: simd<f32, 4>
+    pub w: f32
+    pub h: f32
+    pub line: f32 = 0.0
+    /// How far it goes down below its foot, to stand in the pool.
+    pub low: f32 = 2.0
+    pub color: simd<f32, 4>
+    pub power: f32
+    pub slosh: f32 = 0.0
+}
+
+/// A glowing thread.
+@derive(Copy)
+pub struct Wire {
+    pub a: simd<f32, 4>
+    pub b: simd<f32, 4>
+    pub r: f32
+    pub color: simd<f32, 4>
+    pub power: f32
+}
+
+/// Solid letters.
+@derive(Copy)
+pub struct Body {
+    pub field: u64
+    pub at: simd<f32, 4>
+    pub turn: Turn
+    pub size: f32
+    pub thick: f32
+    pub cx: f32
+    pub cy: f32
+    pub hx: f32
+    pub hy: f32
+    pub steel: f32 = 0.0
+    pub bevel: f32 = 0.018
+    /// Thinner towards the lower right, as a blade is.
+    pub taper: bool = false
+}
+
+/// The glass of the logo: a round pane, half full of blood that slops about.
+@derive(Copy)
+pub struct Lens {
+    pub at: simd<f32, 4>
+    pub turn: Turn
+    pub r: f32
+    pub level: f32
+    pub slosh: f32
+    pub power: f32
+}
+
+pub struct Scene {
+    pub cam: Cam
+    pub time: f32 = 0.0
+    pub rings: Vec<Ring> = []
+    pub signs: Vec<Sign> = []
+    /// Letters lying under the surface, facing up.
+    pub sunk: Vec<Sign> = []
+    pub tubes: Vec<Tube> = []
+    pub wires: Vec<Wire> = []
+    pub bodies: Vec<Body> = []
+    pub lenses: Vec<Lens> = []
+    /// The light in the deep: where it is and how strong.
+    pub beat: f32 = 0.0
+    pub bx: f32 = 0.0
+    pub bz: f32 = 0.0
+    pub deep: f32 = 1.6
+    /// The lamp overhead.
+    pub lamp: f32 = 0.3
+    pub mist: f32 = 1.0
+    /// How rough the surface is.
+    pub rough: f32 = 1.0
+    /// Nothing but black behind the letters.
+    pub empty: bool = false
+    /// The camera is inside the blood.
+    pub drowned: bool = false
+    /// Blood that moves in three dimensions.
+    pub skin: Skin = Skin {}
+}
+
+pub const RED: simd<f32, 4> = std.simd.f32x4.from_array([1.0, 0.008, 0.013, 0.0])
+pub const HOT: simd<f32, 4> = std.simd.f32x4.from_array([1.0, 0.10, 0.075, 0.0])
+pub const PALE: simd<f32, 4> = std.simd.f32x4.from_array([1.0, 0.58, 0.46, 0.0])
+
+/// Light that has come through blood: deep red when weak, towards orange when strong.
+@inline
+pub fn heat(x: f32) -> simd<f32, 4> {
+    let q = x * x / (1.0 + 0.35 * x)
+    vec(x, 0.003 * x + 0.030 * q, 0.006 * x + 0.018 * q)
+}
+
+/// The surface at a point: (height, slope x, slope z). `far` is how far the eye is; small waves fade out there.
+pub fn Scene.surface(s: Scene, x: f32, z: f32, far: f32) -> simd<f32, 4> {
+    let t = s.time
+    let near = 1.0 / (1.0 + far * far * 0.006)
+    let k = s.rough
+    let a = swell(x * 0.42 + t * 0.16, z * 0.42 - t * 0.11, 1)
+    let b = swell(x * 1.15 - t * 0.22, z * 1.15 + t * 0.27, 2)
+    let c = swell(x * 2.9 + z * 0.8 + t * 0.4, z * 2.9 - x * 0.8 - t * 0.31, 3)
+    let ha = 0.030 * k
+    let hb = 0.011 * k * (0.35 + 0.65 * near)
+    let hc = 0.0032 * k * near
+    let h = vx(a) * ha + vx(b) * hb + vx(c) * hc
+    let sx = vy(a) * ha * 0.42 + vy(b) * hb * 1.15 + (vy(c) * 2.9 - vz(c) * 0.8) * hc
+    let sz = vz(a) * ha * 0.42 + vz(b) * hb * 1.15 + (vz(c) * 2.9 + vy(c) * 0.8) * hc
+    for g in s.rings {
+        let dx = x - g.x
+        let dz = z - g.z
+        let r = (dx * dx + dz * dz + 0.0001).sqrt()
+        let width = 0.55 + 0.35 * g.age
+        let u = (r - 2.3 * g.age) / width
+        if u > 2.6 || u < -3.4 { continue }
+        let e = g.power * (0.0 - u * u * (if u > 0.0 { 1.0 } else { 0.45 })).exp() / (1.0 + 0.55 * g.age + 0.12 * r)
+        let (sn, cs) = (u * 5.2).sin_cos()
+        h += e * cs
+        let sl = e * (0.0 - sn * 5.2 - 2.0 * u * (if u > 0.0 { 1.0 } else { 0.45 }) * cs) / width
+        sx += sl * dx / r
+        sz += sl * dz / r
+    }
+    vec(h, sx, sz)
+}
+
+/// What the dark room looks like in a direction. `seen` is true when the eye looks at it directly.
+pub fn Scene.room(s: Scene, d: simd<f32, 4>, seen: bool) -> simd<f32, 4> {
+    let y = vy(d)
+    let flat = (vx(d) * vx(d) + vz(d) * vz(d) + 0.0001).sqrt()
+    let haze = (0.0 - y.abs() * 5.0).exp()
+    let around = vx(d) / flat
+    let beam = swell(around * 3.0 + 4.0, vz(d) / flat * 3.0, 11)
+    let shaft = step(-0.2, 0.5, vx(beam))
+    let col = times(vec(1.0, 0.008, 0.014), (0.007 + 0.045 * s.beat) * haze * (0.35 + 0.65 * shaft) * s.mist)
+    if seen {
+        // Smoke that the beats light up.
+        let a = swell(vx(d) * 2.1 + s.time * 0.05, y * 3.2 - s.time * 0.07, 12)
+        let b = swell(vx(d) * 4.6 - s.time * 0.06 + vx(a) * 0.5, y * 6.0 + vz(d) * 1.5, 13)
+        let smoke = sat(0.42 + 0.42 * vx(a) + 0.24 * vx(b))
+        return col + times(vec(1.0, 0.010, 0.016), smoke * smoke * (0.010 * s.lamp + 0.0035 + 0.026 * s.beat) * s.mist * (0.0 - y.abs() * 0.9).exp())
+    }
+    // The lamp above: a round one with a dark middle, and a long low strip behind.
+    let r = (vx(d) * vx(d) + (vz(d) + 0.25) * (vz(d) + 0.25)).sqrt()
+    let ring = if y > 0.0 { step(0.40, 0.34, r) * step(0.27, 0.31, r) } else { 0.0 }
+    let strip = step(0.035, 0.0, (y - 0.30).abs()) * step(0.25, -0.35, vz(d))
+    col + times(vec(1.0, 0.17, 0.13), s.lamp * (ring * 3.4 + strip * 1.0)) + times(vec(1.0, 0.03, 0.04), s.lamp * 0.04 * (1.0 + y))
+}
+
+/// The light of the deep as it comes up through the surface at a point.
+fn Scene.deep_glow(s: Scene, x: f32, y: f32, z: f32, n: simd<f32, 4>) -> f32 {
+    if s.beat < 0.0005 { return 0.0 }
+    let dx = x - s.bx + vx(n) * 0.9
+    let dz = z - s.bz + vz(n) * 0.9
+    let r2 = dx * dx * 0.55 + dz * dz + (s.deep + y) * (s.deep + y)
+    let r = r2.sqrt()
+    let web = caustic(x, z, s.time)
+    s.beat * 5.2 * (0.0 - r * 0.72).exp() / (0.35 + 0.35 * r2) * (0.55 + 1.1 * web)
+}
+
+/// Bright threads of light, like the floor of a pool in the sun.
+pub fn caustic(x: f32, z: f32, t: f32) -> f32 {
+    let a = swell(x * 0.9 + t * 0.31, z * 0.9 + t * 0.17, 21)
+    let b = swell(x * 1.7 - t * 0.27 + vx(a) * 0.6, z * 1.7 + t * 0.23, 22)
+    let e = 1.0 - (vx(a) * 0.55 + vx(b) * 0.65).abs()
+    let q = e * e * e
+    q * q
+}
+
+/// Adds signs, tubes, threads and glowing mist between the eye and `far` to `col`.
+/// `wide` is the size of a pixel at distance 1, `gone` the distance travelled before this ray began.
+fn Scene.glows(s: Scene, fields: [Field], o: simd<f32, 4>, d: simd<f32, 4>, far: f32, wide: f32, gone: f32, back: simd<f32, 4>) -> simd<f32, 4> {
+    let col = back
+    for g in s.signs {
+        if g.power < 0.001 { continue }
+        let n = cross(g.ax, g.ay)
+        let den = dot(d, n)
+        if den.abs() < 0.0001 { continue }
+        let t = dot(g.at - o, n) / den
+        if t < 0.02 || t > far { continue }
+        let q = o + times(d, t) - g.at
+        let u = dot(q, g.ax) / g.size
+        let v = dot(q, g.ay) / g.size
+        col = letters(fields[g.field], g, u, v, wide * (t + gone) / g.size, col)
+    }
+    for g in s.lenses {
+        let n = g.turn.out(vec(0.0, 0.0, 1.0))
+        let den = dot(d, n)
+        if den.abs() < 0.001 { continue }
+        let t = dot(g.at - o, n) / den
+        if t < 0.02 || t > far { continue }
+        let q = o + times(d, t) - g.at
+        let r = length(q)
+        if r > g.r { continue }
+        let y = vy(q) - g.level - g.slosh * (vx(q) * 5.0 / g.r + s.time * 6.0).sin() - g.slosh * 0.5 * (vx(q) * 8.0 / g.r - s.time * 7.7).sin()
+        let px = wide * (t + gone)
+        let full = sat(0.5 - y / px)
+        let glare = s.room(mirror(d, if den > 0.0 { times(n, -1.0) } else { n }), false)
+        let web = caustic(vx(q) * 2.2, vy(q) * 2.2 + s.time * 0.3, s.time)
+        let inside = heat(g.power * (0.42 + 0.22 * web + 0.6 * step(-0.10, 0.0, y) + 0.5 * step(0.6, 1.0, r / g.r)))
+        col = mix3(times(col, 0.72) + times(glare, 0.10), inside + times(glare, 0.12), full)
+    }
+    for g in s.tubes {
+        if g.power < 0.001 { continue }
+        let den = vz(d)
+        if den.abs() < 0.0001 { continue }
+        let t = (vz(g.at) - vz(o)) / den
+        if t < 0.02 || t > far { continue }
+        let x = vx(o) + vx(d) * t - vx(g.at)
+        let y = vy(o) + vy(d) * t - vy(g.at)
+        let half = g.w * 0.5
+        if x.abs() > half + 1.2 || y > g.h + 1.4 { continue }
+        let top = g.h + g.slosh * (x * 5.0 / g.w + s.time * 5.0).sin()
+        let rr = half * 0.32
+        let qx = x.abs() - half + rr
+        let qy = most(y - top, 0.0 - y - g.low) + rr
+        let dd = least(most(qx, qy), 0.0) + (most(qx, 0.0) * most(qx, 0.0) + most(qy, 0.0) * most(qy, 0.0)).sqrt() - rr
+        let edge = if g.line > 0.0 { dd.abs() - g.line } else { dd }
+        let px = wide * (t + gone)
+        let cover = sat(0.5 - edge / px)
+        let depth = if g.line > 0.0 { 1.0 } else { 0.55 + 0.45 * sat(1.0 + dd * 5.0) + 0.25 * step(-0.12, 0.0, y - top) }
+        let out = most(edge, 0.0)
+        col = mix3(col, times(g.color, g.power * depth), cover) + times(vec(1.0, 0.006, 0.011), g.power * (0.16 * (0.0 - out * 9.0).exp() + 0.05 * (0.0 - out * 2.4).exp()) * (1.0 - cover))
+    }
+    for g in s.wires {
+        let e = g.b - g.a
+        let w = o - g.a
+        let b = dot(d, e)
+        let c = dot(e, e)
+        let dw = dot(d, w)
+        let ew = dot(e, w)
+        let den = c - b * b
+        let h = sat((ew - b * dw) / (den + 0.00001))
+        let t = keep(h * b - dw, 0.0, far)
+        let k = w + times(d, t) - times(e, h)
+        let r = dot(k, k).sqrt()
+        let px = wide * (t + gone)
+        let rr = most(g.r, px * 0.7)
+        if r > rr * 28.0 { continue }
+        col += times(g.color, g.power * (g.r / rr) * ((0.0 - r * r / (rr * rr)).exp() + 0.05 * (0.0 - r / (rr * 5.0)).exp()))
+    }
+    // Mist lit by the deep light: the integral of a point light along the ray.
+    if s.beat > 0.0005 && s.mist > 0.0 {
+        let l = vec(s.bx, 0.05, s.bz) - o
+        let b = dot(l, d)
+        let h = most((dot(l, l) - b * b), 0.03).sqrt()
+        let end = least(far, 60.0)
+        let sum = (((end - b) / h).atan() + (b / h).atan()) / h
+        col += times(vec(1.0, 0.006, 0.012), s.beat * 0.020 * s.mist * most(sum, 0.0))
+    }
+    col
+}
+
+@inline
+fn letters(f: Field, g: Sign, u: f32, v: f32, px: f32, back: simd<f32, 4>) -> simd<f32, 4> {
+    if u < f.x0 - 0.3 || u > f.x0 + f.w.to_f32() / f.per + 0.3 || v < f.y0 - 0.3 || v > f.y0 + f.h.to_f32() / f.per + 0.3 { return back }
+    let e = f.at(u, v)
+    let w = px + g.soft
+    let cover = step(w * 0.75, w * -0.75, e)
+    let out = most(e, 0.0)
+    // Brighter in the middle of the strokes, like a tube of light.
+    let core = 0.82 + 0.3 * step(0.0, -0.07, e)
+    mix3(back, times(g.color, g.power * core), cover) + times(vec(1.0, 0.006, 0.011), g.power * g.halo * (0.20 * (0.0 - out * 16.0).exp() + 0.055 * (0.0 - out * 4.5).exp()) * (1.0 - cover))
+}
+
+/// Where a ray meets the calm surface, or -1.
+fn Scene.meets(s: Scene, o: simd<f32, 4>, d: simd<f32, 4>) -> f32 {
+    let dy = vy(d)
+    if dy > -0.0005 { return -1.0 }
+    let t = (0.0 - vy(o)) / dy
+    if t < 0.0 || t > 160.0 { return -1.0 }
+    for _ in 0..2 {
+        let p = o + times(d, t)
+        let h = vx(s.surface(vx(p), vz(p), t))
+        // Near the horizon a small height is a long way.
+        t = keep((h - vy(o)) / dy, t * 0.7, t * 1.3)
+    }
+    t
+}
+
+/// The colour of the surface at `p`, seen along `d`.
+fn Scene.blood(s: Scene, fields: [Field], p: simd<f32, 4>, d: simd<f32, 4>, n: simd<f32, 4>, wide: f32, gone: f32) -> simd<f32, 4> {
+    let up = if dot(d, n) > -0.02 { unit(n - times(d, dot(d, n) + 0.02)) } else { n }
+    let c = sat(0.0 - dot(d, up))
+    let q = 1.0 - c
+    let q2 = q * q
+    let shine = 0.055 + 0.945 * q2 * q2 * q
+    let r = mirror(d, up)
+    let away = if vy(r) < 0.004 { unit(vec(vx(r), 0.004, vz(r))) } else { r }
+    let from = p + vec(0.0, 0.002, 0.0)
+    let over = s.behind(fields, from, away, wide, gone)
+    let below = heat(s.deep_glow(vx(p), vy(p), vz(p), up)) + vec(0.0030, 0.0, 0.00005)
+    // Letters under the surface, bent by the waves.
+    if s.sunk.len() > 0 {
+        let b = times(d, 0.74) + times(up, 0.74 * c - (1.0 - 0.5476 * (1.0 - c * c)).sqrt())
+        for g in s.sunk {
+            if g.power < 0.001 { continue }
+            let t = (vy(g.at) - vy(p)) / vy(b)
+            if t < 0.0 { continue }
+            let e = p + times(b, t) - g.at
+            let u = dot(e, g.ax) / g.size
+            let v = dot(e, g.ay) / g.size
+            below = letters(fields[g.field], g, u, v, wide * (gone + t) / g.size, below)
+        }
+    }
+    times(below, 1.0 - shine) + times(over, shine)
+}
+
+/// What a ray sees above the surface when it can no longer hit the surface.
+fn Scene.behind(s: Scene, fields: [Field], o: simd<f32, 4>, d: simd<f32, 4>, wide: f32, gone: f32) -> simd<f32, 4> {
+    let hit = s.solid(fields, o, d, 80.0)
+    if s.skin.on {
+        let w = s.skin.meet(o + times(d, 0.05), d, hit.t, 1.7)
+        if w.t >= 0.0 {
+            let p = o + times(d, w.t + 0.05)
+            let q = 1.0 - sat(0.0 - dot(d, w.n))
+            let lit = times(heat(s.deep_glow(vx(p), vy(p), vz(p), w.n) * mix(1.9, 0.8, w.body)), 0.9) + times(s.room(mirror(d, w.n), false), 0.05 + 0.7 * q * q * q * q)
+            return s.glows(fields, o, d, w.t, wide, gone, lit)
+        }
+    }
+    let back = if hit.t < 80.0 { s.metal(fields, o + times(d, hit.t), d, hit.n, hit.steel, false) } else { s.room(d, false) }
+    s.glows(fields, o, d, hit.t, wide, gone, back)
+}
+
+@derive(Copy)
+pub struct Hit {
+    pub t: f32
+    pub n: simd<f32, 4>
+    pub steel: f32
+}
+
+/// Distance to one solid in its own space, in ems.
+@inline
+fn shape_at(f: Field, b: Body, p: simd<f32, 4>) -> f32 {
+    let thick = if b.taper { b.thick * mix(1.0, 0.22, step(1.20, 1.95, (vx(p) - vy(p)) * 0.70710678)) } else { b.thick }
+    let bevel = least(b.bevel, thick * 0.9)
+    let e = f.at(vx(p), vy(p)) + bevel
+    let z = vz(p).abs() - thick + bevel
+    least(most(e, z), 0.0) + (most(e, 0.0) * most(e, 0.0) + most(z, 0.0) * most(z, 0.0)).sqrt() - bevel
+}
+
+pub fn Scene.solid(s: Scene, fields: [Field], o: simd<f32, 4>, d: simd<f32, 4>, far: f32) -> Hit {
+    let best = Hit { t: far, n: vec(0.0, 1.0, 0.0), steel: 0.0 }
+    for b in s.bodies {
+        let lo = times(b.turn.into(o - b.at), 1.0 / b.size)
+        let ld = b.turn.into(d)
+        // The box around the letter.
+        let mx = 1.0 / (if vx(ld).abs() < 0.00001 { 0.00001 } else { vx(ld) })
+        let my = 1.0 / (if vy(ld).abs() < 0.00001 { 0.00001 } else { vy(ld) })
+        let mz = 1.0 / (if vz(ld).abs() < 0.00001 { 0.00001 } else { vz(ld) })
+        let ax = (b.cx - vx(lo)) * mx
+        let ay = (b.cy - vy(lo)) * my
+        let az = (0.0 - vz(lo)) * mz
+        let kx = (b.hx * mx).abs()
+        let ky = (b.hy * my).abs()
+        let kz = (b.thick * mz).abs()
+        let t0 = most(most(ax - kx, ay - ky), most(az - kz, 0.0))
+        let t1 = least(least(ax + kx, ay + ky), least(az + kz, best.t / b.size))
+        if t0 > t1 { continue }
+        let t = t0 + 0.0005
+        let f: view Field = fields[b.field]
+        for _ in 0..56 {
+            let p = lo + times(ld, t)
+            let e = shape_at(f, b, p)
+            if e < 0.0012 {
+                let h: f32 = 0.004
+                let n = vec(shape_at(f, b, p + vec(h, 0.0, 0.0)) - shape_at(f, b, p - vec(h, 0.0, 0.0)), shape_at(f, b, p + vec(0.0, h, 0.0)) - shape_at(f, b, p - vec(0.0, h, 0.0)), shape_at(f, b, p + vec(0.0, 0.0, h)) - shape_at(f, b, p - vec(0.0, 0.0, h)))
+                best = Hit { t: t * b.size, n: unit(b.turn.out(n)), steel: b.steel }
+                break
+            }
+            t += most(e * 0.96, 0.0012)
+            if t > t1 { break }
+        }
+    }
+    best
+}
+
+/// Solid things: bone-coloured letters (`steel` 0) or polished steel (`steel` 1).
+fn Scene.metal(s: Scene, fields: [Field], p: simd<f32, 4>, d: simd<f32, 4>, n: simd<f32, 4>, steel: f32, first: bool) -> simd<f32, 4> {
+    let r = mirror(d, n)
+    let q = 1.0 - sat(0.0 - dot(d, n))
+    let f = mix(0.05, 0.62, steel) + mix(0.95, 0.38, steel) * q * q * q * q * q
+    let to = vec(s.bx, 0.0 - s.deep * 0.6, s.bz) - p
+    let r2 = dot(to, to)
+    let under = most(dot(n, unit(to)) * 0.75 + 0.25, 0.0) * s.beat * 3.0 / (0.6 + r2 * 0.35)
+    let key = most(dot(n, unit(vec(-0.25, 0.8, 0.55))), 0.0)
+    let rim = most(dot(n, unit(vec(0.6, 0.35, -0.75))), 0.0)
+    let paint = mix3(vec(0.80, 0.72, 0.66), vec(0.35, 0.33, 0.33), steel)
+    let lit = paint * (times(vec(1.0, 0.86, 0.80), s.lamp * (key * 0.9 + 0.03)) + times(vec(1.0, 0.25, 0.2), s.lamp * rim * 1.3)) + times(paint * vec(1.0, 0.06, 0.05), under)
+    let glint = if s.drowned { vec(0.0, 0.0, 0.0) } else { s.room(r, false) }
+    let low = if vy(r) < 0.0 && first && !s.drowned {
+        // The pool as the thing reflects it.
+        let t = vy(p) / (0.0 - vy(r) + 0.001)
+        heat(s.deep_glow(vx(p) + vx(r) * t, 0.0, vz(p) + vz(r) * t, vec(0.0, 1.0, 0.0)))
+    } else { vec(0.0, 0.0, 0.0) }
+    times(lit, 1.0 - f) + times(glint + low, f)
+}
+
+@inline(always)
+fn with_depth(c: simd<f32, 4>, t: f32) -> simd<f32, 4> { std.simd.f32x4.from_array([vx(c), vy(c), vz(c), t]) }
+
+/// The colour along a ray from the eye. The fourth number is how far away it was seen.
+pub fn Scene.see(s: Scene, fields: [Field], d: simd<f32, 4>, wide: f32) -> simd<f32, 4> {
+    let o = s.cam.pos
+    if s.drowned { return s.see_below(fields, d, wide) }
+    if s.empty { return with_depth(s.glows(fields, o, d, 100.0, wide, 0.0, vec(0.0, 0.0, 0.0)), 100.0) }
+    let tp = s.meets(o, d)
+    let far = if tp > 0.0 { tp } else { 200.0 }
+    if s.skin.on {
+        // Inside the moving part the calm surface does not count.
+        let hit = s.solid(fields, o, d, 200.0)
+        let w = s.skin.meet(o, d, least(hit.t, 60.0), 1.0)
+        let calm = tp > 0.0 && s.skin.moved(vx(o) + vx(d) * tp, vz(o) + vz(d) * tp) < 0.004
+        if w.t >= 0.0 && (!calm || w.t < tp) {
+            let p = o + times(d, w.t)
+            let k = s.surface(vx(p), vz(p), w.t)
+            // Near the resting height the surface is mostly the calm one; what stands up is all its own.
+            let stands = step(0.03, 0.24, (vy(p) - vx(k)).abs())
+            let n = unit(mix3(unit(vec(0.0 - vy(k), 1.0, 0.0 - vz(k))), w.n, step(0.0, 0.25, s.skin.moved(vx(p), vz(p))) * (0.30 + 0.70 * stands)))
+            let c = s.blood(fields, p, d, n, wide, w.t) + times(s.sheen(n), stands) + heat(s.deep_glow(vx(p), vy(p), vz(p), n) * (1.0 - w.body) * 1.6 * stands)
+            return with_depth(s.glows(fields, o, d, w.t, wide, 0.0, c), w.t)
+        }
+        if hit.t < 199.0 && (!calm || hit.t < tp) { return with_depth(s.glows(fields, o, d, hit.t, wide, 0.0, s.metal(fields, o + times(d, hit.t), d, hit.n, hit.steel, true)), hit.t) }
+    }
+    let hit = s.solid(fields, o, d, far)
+    let back = if hit.t < far { s.metal(fields, o + times(d, hit.t), d, hit.n, hit.steel, true) } else if tp > 0.0 {
+        let p = o + times(d, tp)
+        let k = s.surface(vx(p), vz(p), tp)
+        let n = unit(vec(0.0 - vy(k), 1.0, 0.0 - vz(k)))
+        let c = s.blood(fields, p, d, n, wide, tp)
+        // Far away the surface melts into the haze.
+        mix3(s.room(vec(vx(d), 0.0, vz(d)), true), c, (0.0 - tp * tp * 0.0005).exp())
+    } else { s.room(d, true) }
+    with_depth(s.glows(fields, o, d, hit.t, wide, 0.0, back), hit.t)
+}
+
+/// What the lamp adds to blood that stands up from the pool.
+fn Scene.sheen(s: Scene, n: simd<f32, 4>) -> simd<f32, 4> {
+    let key = most(dot(n, unit(vec(-0.45, 0.55, 0.70))), 0.0)
+    let rim = most(dot(n, unit(vec(0.75, 0.30, -0.60))), 0.0)
+    times(vec(1.0, 0.018, 0.022), s.lamp * (0.16 * key * key + 0.30 * rim))
+}
+
+/// The colour of a drop of blood at a point of its surface.
+pub fn Scene.drop_color(s: Scene, p: simd<f32, 4>, d: simd<f32, 4>, n: simd<f32, 4>) -> simd<f32, 4> {
+    let q = 1.0 - sat(0.0 - dot(d, n))
+    if s.drowned { return heat(s.beat * 0.5 * q * q * q + 0.03 * q * q) }
+    let shine = 0.05 + 0.8 * q * q * q * q
+    let through = 0.45 + 0.55 * sat(0.0 - vy(n))
+    times(heat(s.deep_glow(vx(p), vy(p) * 0.6, vz(p), n) * 1.5 * through) + s.sheen(n) + vec(0.004, 0.0, 0.0), 1.0 - shine) + times(s.room(mirror(d, n), false), shine)
+}
+
+/// The colour along a ray when the eye is under the surface: red dark, with the deep light as the only sun.
+fn Scene.see_below(s: Scene, fields: [Field], d: simd<f32, 4>, wide: f32) -> simd<f32, 4> {
+    let o = s.cam.pos
+    let ts = if vy(d) > 0.001 { (0.0 - vy(o)) / vy(d) } else { 60.0 }
+    let hit = s.solid(fields, o, d, least(ts, 60.0))
+    let l = vec(s.bx, 0.0 - s.deep, s.bz) - o
+    let b = dot(l, d)
+    let h = most(dot(l, l) - b * b, 0.02).sqrt()
+    let end = hit.t
+    // Light scattered by the blood between the eye and what it sees.
+    let glow = s.beat * (((end - b) / h).atan() + (b / h).atan()) / h * (0.0 - h * 0.30).exp() * 0.75
+    let p = o + times(d, hit.t)
+    let back = if hit.t < least(ts, 60.0) {
+        let c = s.metal(fields, p, d, hit.n, hit.steel, true)
+        times(c * vec(1.0, 0.25, 0.22), 1.5)
+    } else if ts < 60.0 {
+        // The surface from below: a mirror, except where the lamp shines through.
+        let k = s.surface(vx(p) * 1.0, vz(p) * 1.0, ts)
+        let n = unit(vec(0.0 - vy(k) * 2.4, 1.0, 0.0 - vz(k) * 2.4))
+        let up = dot(d, n)
+        let through = step(0.62, 0.80, up)
+        let web = caustic(vx(p) * 0.8 + vy(k), vz(p) * 0.8 + vz(k), s.time)
+        let r = d - times(n, 2.0 * up)
+        let to = vec(s.bx, 0.0 - s.deep, s.bz) - p
+        let shine = most(dot(unit(to), r), 0.0)
+        times(vec(1.0, 0.10, 0.09), s.lamp * through * (0.35 + 1.5 * web)) + heat(s.beat * (0.10 + 0.55 * web + 2.0 * shine * shine * shine * shine * shine * shine * shine * shine))
+    } else { vec(0.0, 0.0, 0.0) }
+    let fog = (0.0 - end * 0.17).exp()
+    with_depth(times(back, fog) + heat(glow) + vec(0.004 + 0.010 * most(vy(d), 0.0), 0.0, 0.0001), end)
+}

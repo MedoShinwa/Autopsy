@@ -1,0 +1,323 @@
+/// The sound of the film. Nothing is recorded: every sample is worked out here, on the same score
+/// as the picture.
+namespace film
+
+priv const RATE: f32 = 48000.0
+priv const TAU: f32 = 6.2831853
+
+struct Mix {
+    /// Left and right in turn.
+    dry: Vec<f32>
+    /// What goes to the echo of the hall.
+    wet: Vec<f32>
+}
+
+/// A gentle low-pass filter and its memory.
+@derive(Copy)
+struct Soft { a: f32 = 0.0, b: f32 = 0.0 }
+
+@inline(always)
+fn Soft.low(mut s: Soft, x: f32, hz: f32) -> f32 {
+    let k = 1.0 - (0.0 - TAU * hz / RATE).exp()
+    s.a += (x - s.a) * k
+    s.b += (s.a - s.b) * k
+    s.b
+}
+
+/// Noise from -1 to 1.
+@inline(always)
+fn hiss(i: u64, seed: i32) -> f32 { grain(i.to_i32(), seed, 99) * 2.0 - 1.0 }
+
+fn Mix.add(mut m: Mix, i: u64, l: f32, r: f32, send: f32) {
+    if i * 2 + 1 >= m.dry.len() { return }
+    m.dry[i * 2] += l
+    m.dry[i * 2 + 1] += r
+    m.wet[i * 2] += l * send
+    m.wet[i * 2 + 1] += r * send
+}
+
+fn at(t: f32) -> u64 { (most(t, 0.0) * RATE).to_u64() }
+
+/// One thump of the heart: a low knock that falls in pitch, with enough edge for small speakers.
+fn Mix.thump(mut m: Mix, t: f32, power: f32, high: f32, low: f32, long: f32) {
+    let n = at(long * 5.0)
+    let from = at(t)
+    let phase: f32 = 0.0
+    let skin = Soft {}
+    for i in 0..n {
+        let u = i.to_f32() / RATE
+        let hz = low + (high - low) * (0.0 - u * 26.0).exp()
+        phase += TAU * hz / RATE
+        let e = step(0.0, 0.004, u) * (0.0 - u / long).exp()
+        let body = phase.sin() + 0.60 * (phase * 2.0 + 0.4).sin() * (0.0 - u * 8.0).exp() + 0.20 * (phase * 3.1).sin() * (0.0 - u * 16.0).exp()
+        let slap = skin.low(hiss(i, 11), 620.0) * (0.0 - u * 42.0).exp() * 1.6
+        let v = soft_clip((body * 1.35 + slap) * e * 1.25) * power
+        m.add(from + i, v, v, 0.16)
+    }
+}
+
+@inline(always)
+fn soft_clip(x: f32) -> f32 { let y = keep(x, -3.0, 3.0); y * (27.0 + y * y) / (27.0 + 9.0 * y * y) }
+
+fn Mix.beat(mut m: Mix, b: Beat) {
+    let k = b.power * 1.05
+    m.thump(b.at, k, 118.0, 46.0, 0.115)
+    m.thump(b.at + b.gap, k * 0.66, 142.0, 60.0, 0.080)
+}
+
+/// A deep blow that shakes the room.
+fn Mix.boom(mut m: Mix, t: f32, power: f32, long: f32) {
+    let from = at(t)
+    let phase: f32 = 0.0
+    let s = Soft {}
+    for i in 0..at(long * 4.0) {
+        let u = i.to_f32() / RATE
+        phase += TAU * (27.0 + 62.0 * (0.0 - u * 7.0).exp()) / RATE
+        let e = step(0.0, 0.006, u) * (0.0 - u / long).exp()
+        let rumble = s.low(hiss(i, 12), 130.0) * 3.0 * (0.0 - u * 1.6).exp()
+        let v = soft_clip((phase.sin() * 1.5 + 0.30 * (phase * 2.0).sin() + rumble) * e) * power
+        m.add(from + i, v, v, 0.35)
+    }
+}
+
+/// A dark chord of many saws whose filter opens and closes.
+fn Mix.brass(mut m: Mix, t: f32, notes: Vec<f32>, power: f32, rise: f32, long: f32, open: f32) {
+    let from = at(t)
+    for k in 0..notes.len() {
+        for v in 0..3u64 {
+            let hz = notes[k] * (1.0 + (v.to_f32() - 1.0) * 0.0052)
+            let side = (v.to_f32() - 1.0) * 0.6
+            let phase = grain(k.to_i32(), v.to_i32(), 91)
+            let s = Soft {}
+            for i in 0..at(rise + long * 4.5) {
+                let u = i.to_f32() / RATE
+                phase += hz / RATE
+                if phase > 1.0 { phase -= 1.0 }
+                let e = if u < rise { step(0.0, rise, u) } else { (0.0 - (u - rise) / long).exp() }
+                let x = s.low(phase * 2.0 - 1.0, 70.0 + open * e * e) * e * power * 0.30
+                m.add(from + i, x * (1.0 - side), x * (1.0 + side), 0.5)
+            }
+        }
+    }
+}
+
+/// Moving air or liquid: noise in a band whose centre travels.
+fn Mix.rush(mut m: Mix, t: f32, long: f32, from_hz: f32, to_hz: f32, power: f32, peak: f32, pan: f32, seed: i32) {
+    let from = at(t)
+    let hi = Soft {}
+    let lo = Soft {}
+    let n = at(long)
+    for i in 0..n {
+        let u = i.to_f32() / n.to_f32()
+        let hz = from_hz * (to_hz / from_hz).pow(u)
+        let x = hi.low(hiss(i, seed), hz * 1.7)
+        let y = x - lo.low(x, hz * 0.55)
+        let e = if u < peak { let q = u / peak; q * q } else { let q = (1.0 - u) / (1.0 - peak); q * q }
+        let v = y * e * power * 2.6
+        let side = pan * (u * 2.0 - 1.0)
+        m.add(from + i, v * (1.0 - side), v * (1.0 + side), 0.3)
+    }
+}
+
+/// A drop: a short tone that jumps up.
+fn Mix.plip(mut m: Mix, t: f32, hz: f32, power: f32, side: f32) {
+    let from = at(t)
+    let phase: f32 = 0.0
+    for i in 0..at(0.16) {
+        let u = i.to_f32() / RATE
+        phase += TAU * hz * (1.0 + 5.0 * u) / RATE
+        let v = phase.sin() * step(0.0, 0.003, u) * (0.0 - u * 34.0).exp() * power
+        m.add(from + i, v * (1.0 - side), v * (1.0 + side), 0.9)
+    }
+}
+
+fn Mix.click(mut m: Mix, t: f32, power: f32, seed: i32) {
+    let from = at(t)
+    let s = Soft {}
+    let d = Soft {}
+    for i in 0..at(0.05) {
+        let u = i.to_f32() / RATE
+        let x = hiss(i, seed)
+        let v = ((x - s.low(x, 1900.0)) * (0.0 - u * 420.0).exp() * 0.8 + d.low(x, 420.0) * (0.0 - u * 110.0).exp() * 2.4) * power
+        m.add(from + i, v * 0.95, v * 1.05, 0.22)
+    }
+}
+
+/// Everything in its place, as a 16-bit WAV file.
+pub fn sound() -> Vec<u8> {
+    let n = at(END)
+    let m = Mix { dry: zeros(n * 2), wet: zeros(n * 2) }
+    // The hall itself: a low tone that is always there, and grows.
+    let a = Soft {}
+    let b = Soft {}
+    for i in 0..n {
+        let t = i.to_f32() / RATE
+        let level = 0.10 * step(0.0, 3.0, t) + 0.05 * step(FALL, HIT, t) - 0.03 * step(HIT + 1.0, HIT + 3.0, t) + 0.06 * step(FEATURES, VERSUS, t) + 0.09 * step(VERSUS, HUSH, t)
+        let quiet = if t > HUSH - 0.03 && t < MADE { 0.0 } else if t > MADE && t < RISE { 0.5 } else if t >= RISE { 0.55 * step(RISE, RISE + 2.0, t) * (1.0 - step(FLAT, FLAT + 1.2, t)) } else { 1.0 }
+        let e = level * quiet
+        if e <= 0.0 { continue }
+        let w = 1.0 + 0.2 * (t * 0.7).sin()
+        let deep = (t * TAU * 36.7).sin() + 0.7 * (t * TAU * 36.95).sin() + 0.5 * (t * TAU * 55.1).sin() + 0.24 * (t * TAU * 73.6).sin() * w
+        let air = hiss(i, 1)
+        let l = deep * 0.55 + a.low(air, 190.0 + 90.0 * w) * 2.0
+        let r = deep * 0.55 + b.low(hiss(i, 2), 190.0 + 90.0 * w) * 2.0
+        m.add(i, l * e, r * e, 0.25)
+    }
+    for q in beats() { m.beat(q) }
+    m.plip(1.3, 820.0, 0.34, -0.1)
+    m.plip(1.42, 1240.0, 0.12, 0.2)
+
+    // The word comes down.
+    m.rush(FALL - 0.3, HIT - FALL + 0.4, 240.0, 1050.0, 0.55, 0.93, 0.25, 21)
+    m.rush(FALL + 0.6, HIT - FALL - 0.45, 90.0, 210.0, 0.95, 0.95, 0.0, 22)
+    let hit = HIT + 0.10
+    m.boom(hit, 0.95, 0.85)
+    m.boom(hit + 0.05, 0.40, 1.9)
+    m.rush(hit - 0.02, 1.7, 3800.0, 420.0, 0.95, 0.03, 0.3, 23)
+    m.rush(hit + 0.1, 3.4, 900.0, 260.0, 0.60, 0.10, -0.4, 24)
+    m.brass(hit, [36.7, 55.0, 73.4, 110.0], 0.34, 0.03, 0.9, 900.0)
+    // What went up comes down again.
+    for i in 0..90i32 {
+        let t = hit + 1.5 + 2.7 * grain(i, 1, 92)
+        m.plip(t, 420.0 + 1500.0 * grain(i, 2, 92), 0.05 * (0.3 + grain(i, 3, 92)), (grain(i, 4, 92) - 0.5) * 1.6)
+    }
+    m.rush(hit + 1.6, 2.6, 1400.0, 500.0, 0.34, 0.35, 0.2, 25)
+
+    // Under the surface everything is dull and close.
+    m.rush(SINK - 0.1, FEATURES - SINK, 150.0, 90.0, 1.3, 0.25, 0.0, 26)
+    m.brass(SINK + 0.2, [27.5, 41.2, 61.7], 0.26, 1.2, 0.9, 160.0)
+    for i in 0..40i32 { m.plip(SINK + 0.2 + 2.6 * grain(i, 1, 93), 170.0 + 330.0 * grain(i, 2, 93), 0.08 * grain(i, 3, 93), (grain(i, 4, 93) - 0.5) * 1.6) }
+
+    // The features.
+    let root: Vec<f32> = [36.7, 36.7, 32.7, 41.2]
+    for i in 0..4u64 {
+        let t = feature_at(i)
+        m.rush(t - 0.40, 0.42, 300.0, 2400.0, 0.30, 0.96, 0.0, 30 + i.to_i32())
+        m.boom(t, 0.28, 0.40)
+        m.brass(t, [root[i], root[i] * 1.5, root[i] * 2.0, root[i] * 3.0], 0.27, 0.02, 0.75, 760.0)
+        m.rush(t, 1.1, 2600.0, 500.0, 0.20, 0.02, 0.3, 40 + i.to_i32())
+    }
+    // The container falls apart.
+    for i in 0..14i32 { m.click(feature_at(2) + 0.55 + 1.1 * grain(i, 1, 94), 0.20, 70 + i) }
+
+    // The comparison: a push of air with every move of the camera, and a tone that climbs.
+    for i in 0..5u64 {
+        let t = versus_at(i)
+        if i > 0 { m.rush(t - 0.40, 0.72, 420.0, 1500.0, 0.42, 0.55, if i % 2 == 0 { 0.7 } else { -0.7 }, 50 + i.to_i32()) }
+        m.boom(t, 0.24, 0.28)
+        let k = 1.0 + 0.0595 * i.to_f32()
+        m.brass(t, [36.7 * k, 55.0 * k, 73.4 * k, 110.0 * k], 0.25, 0.02, 0.55, 820.0 + 120.0 * i.to_f32())
+    }
+    for i in 0..7u64 {
+        let t = rush_at(i)
+        let k = 1.335 * (1.0 + 0.0595 * i.to_f32())
+        m.boom(t, 0.36, 0.20)
+        m.brass(t, [36.7 * k, 55.0 * k, 110.0 * k, 146.8 * k], 0.30, 0.01, 0.26, 1500.0 + 160.0 * i.to_f32())
+        m.rush(t + 0.10, 0.40, 900.0, 3600.0, 0.40, 0.65, if i % 2 == 0 { 0.8 } else { -0.8 }, 60 + i.to_i32())
+    }
+    let phase: f32 = 0.0
+    let up = Soft {}
+    let from = VERSUS + 3.0
+    for i in at(from)..at(HUSH) {
+        let u = (i.to_f32() / RATE - from) / (HUSH - from)
+        phase += TAU * 110.0 * (2.0f32).pow(u * u * 2.6) / RATE
+        let x = hiss(i, 3)
+        let v = ((phase.sin() + 0.5 * (phase * 1.5).sin() + 0.3 * (phase * 2.01).sin()) * 0.055 + (x - up.low(x, 5200.0 - 3600.0 * u)) * 0.09) * u * u
+        m.add(i, v, v, 0.35)
+    }
+    // Then nothing: what still sounds is cut off.
+    for i in at(HUSH)..at(HUSH + 0.05) {
+        let k = 1.0 - (i.to_f32() / RATE - HUSH) / 0.05
+        m.dry[i * 2] *= k; m.dry[i * 2 + 1] *= k; m.wet[i * 2] *= k; m.wet[i * 2 + 1] *= k
+    }
+    for i in at(HUSH + 0.05)..at(MADE - 0.01) { m.dry[i * 2] = 0.0; m.dry[i * 2 + 1] = 0.0; m.wet[i * 2] = 0.0; m.wet[i * 2 + 1] = 0.0 }
+
+    // Made in Blood.
+    m.boom(MADE, 0.95, 0.95)
+    m.brass(MADE, [36.7, 55.0, 73.4, 110.0, 146.8], 0.42, 0.02, 1.25, 1500.0)
+    m.rush(MADE, 2.2, 3400.0, 300.0, 0.42, 0.02, 0.3, 80)
+
+    // The mark comes up.
+    m.rush(RISE - 0.1, 1.75, 200.0, 2600.0, 0.55, 0.985, 0.0, 81)
+    m.brass(RISE + 0.2, [36.7, 73.4, 110.0], 0.30, 1.5, 1.2, 420.0)
+    let out = RISE + 1.55
+    m.boom(out, 0.55, 0.6)
+    m.rush(out, 3.6, 1500.0, 700.0, 0.52, 0.08, 0.2, 82)
+    m.rush(out + 0.1, 4.4, 480.0, 300.0, 0.42, 0.12, -0.3, 83)
+    for i in 0..70i32 { m.plip(out + 0.5 + 4.2 * grain(i, 1, 95).sqrt(), 500.0 + 1300.0 * grain(i, 2, 95), 0.045 * (0.3 + grain(i, 3, 95)), (grain(i, 4, 95) - 0.5) * 1.4) }
+    m.brass(out, [146.8, 220.0, 293.7, 329.6], 0.16, 1.6, 1.6, 1500.0)
+    m.boom(LAST, 1.0, 1.15)
+    m.brass(LAST, [36.7, 55.0, 73.4, 110.0, 146.8, 220.0, 293.7], 0.42, 0.02, 1.0, 2000.0)
+    m.rush(LAST, 2.4, 4200.0, 400.0, 0.42, 0.02, 0.3, 84)
+
+    // The monitor: one beep with the last beat, then the line stays flat.
+    for i in at(LAST)..at(LINE + 2.6) {
+        let t = i.to_f32() / RATE
+        let one = step(LAST, LAST + 0.008, t) * (1.0 - step(LAST + 0.13, LAST + 0.15, t))
+        let flat = step(FLAT, FLAT + 0.01, t) * (1.0 - 0.55 * step(NAME - 0.4, NAME + 0.6, t)) * (1.0 - step(LINE + 0.8, LINE + 2.5, t))
+        let v = ((t - LAST) * TAU * 940.0).sin() * (one * 0.10 + flat * 0.085)
+        m.add(i, v, v, 0.18)
+    }
+    for i in 0..7u64 { m.click(title_key(i), 0.62, 100 + i.to_i32()) }
+    for i in 0..42u64 { m.click(line_key(i), 0.26 + 0.10 * grain(i.to_i32(), 1, 96), 120 + i.to_i32()) }
+    m.boom(title_key(6) + 0.02, 0.22, 0.7)
+    m.finish()
+}
+
+/// Adds the echo of a large hall, evens out the level and writes the file.
+fn Mix.finish(mut m: Mix) -> Vec<u8> {
+    let n = m.dry.len() / 2
+    let size: Vec<u64> = [1931, 2213, 2477, 2791, 3089, 3371, 3697, 4021]
+    let lines: Vec<Vec<f32>> = [zeros(q) for q in size]
+    let soft: Vec<f32> = zeros(8)
+    let where: Vec<u64> = [0 for _ in 0..8]
+    let peak: f32 = 0.0
+    let block: (f32, f32) = (0.0, 0.0)
+    for i in 0..n {
+        let sum: f32 = 0.0
+        let v: [f32; 8] = [0.0; 8]
+        for k in 0..8u64 {
+            let x = lines[k][where[k]]
+            soft[k] += (x - soft[k]) * 0.42
+            v[k] = soft[k]
+            sum += v[k]
+        }
+        let l = m.wet[i * 2]
+        let r = m.wet[i * 2 + 1]
+        for k in 0..8u64 {
+            // Every line hears all the others.
+            lines[k][where[k]] = (if k % 2 == 0 { l } else { r }) * 0.5 + (v[k] - sum * 0.25) * 0.865
+            where[k] = (where[k] + 1) % size[k]
+        }
+        let el = (v[0] + v[2] - v[4] + v[6]) * 0.55
+        let er = (v[1] - v[3] + v[5] + v[7]) * 0.55
+        // Keep the very bottom out: no speaker needs it.
+        let (hl, hr) = block
+        let xl = m.dry[i * 2] + el
+        let xr = m.dry[i * 2 + 1] + er
+        block = (hl + (xl - hl) * 0.0029, hr + (xr - hr) * 0.0029)
+        m.dry[i * 2] = soft_clip((xl - hl) * 1.05)
+        m.dry[i * 2 + 1] = soft_clip((xr - hr) * 1.05)
+        peak = most(peak, most(m.dry[i * 2].abs(), m.dry[i * 2 + 1].abs()))
+    }
+    let gain = 0.66 / peak
+    let out = std.bytes.Bytes.with_capacity(n * 4 + 44)
+    out.push_str("RIFF")
+    out.push_u32_le((n * 4 + 36).to_u32())
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(2)
+    out.push_u32_le(48000)
+    out.push_u32_le(192000)
+    out.push_u16_le(4)
+    out.push_u16_le(16)
+    out.push_str("data")
+    out.push_u32_le((n * 4).to_u32())
+    for i in 0..n * 2 {
+        let edge = 1.0 - step((n * 2).to_f32() - 48000.0, (n * 2).to_f32(), i.to_f32())
+        let q = (m.dry[i] * gain * edge * 32767.0 + grain(i.to_i32(), 1, 98) - 0.5).to_i32()
+        out.push_u16_le((q & 0xFFFF).cast_unsigned().to_u16())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

@@ -1,0 +1,21 @@
+# SearXNG settings for the comparison. Its npm engine asks the same address as Autopsy's.
+use_default_settings: true
+server: { secret_key: "measure-only-0123456789", limiter: false, image_proxy: false }
+search: { formats: [html, json] }
+outgoing: { request_timeout: 10 }
+engines:
+  - name: npm
+    engine: json_engine
+    paging: true
+    first_page_num: 0
+    search_url: https://registry.npmjs.org/-/v1/search?text={query}&size=15
+    results_query: objects
+    url_query: package/links/npm
+    title_query: package/name
+    content_query: package/description
+    suggestion_query: ""
+    page_size: 15
+    categories: [it, packages]
+    disabled: false
+    timeout: 10.0
+    shortcut: npm

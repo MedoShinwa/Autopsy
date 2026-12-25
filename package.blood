@@ -1,0 +1,82 @@
+Package {
+    name: "autopsy"
+    version: "1.0.0"
+    entry: "autopsy.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "AddFontMemResourceEx",
+            "AdjustWindowRectExForDpi",
+            "AppendMenuW",
+            "CloseClipboard",
+            "CreateFontW",
+            "CreatePopupMenu",
+            "CreateWindowExW",
+            "DefWindowProcA",
+            "DeleteObject",
+            "DestroyMenu",
+            "DestroyWindow",
+            "DispatchMessageA",
+            "DrawTextW",
+            "DwmSetWindowAttribute",
+            "EmptyClipboard",
+            "FillRect",
+            "FindWindowA",
+            "FrameRect",
+            "GetClientRect",
+            "GetCurrentThreadId",
+            "GetCursorPos",
+            "GetDlgCtrlID",
+            "GetDpiForWindow",
+            "GetMessageA",
+            "GetModuleHandleA",
+            "GetStockObject",
+            "GetWindowTextW",
+            "IsWindowVisible",
+            "GlobalAlloc",
+            "GlobalLock",
+            "GlobalUnlock",
+            "InvalidateRect",
+            "IsDialogMessageA",
+            "LoadCursorA",
+            "LoadImageA",
+            "MessageBoxW",
+            "OpenClipboard",
+            "PostMessageW",
+            "RegisterClassExA",
+            "RegisterWindowMessageA",
+            "SelectObject",
+            "SendMessageW",
+            "SetBkMode",
+            "SetClipboardData",
+            "SetDCBrushColor",
+            "SetFocus",
+            "SetForegroundWindow",
+            "SetMenuDefaultItem",
+            "SetTextColor",
+            "SetWindowPos",
+            "SetWindowTextW",
+            "SetTimer",
+            "EndMenu",
+            "PostQuitMessage",
+            "KillTimer",
+            "ShellExecuteW",
+            "Shell_NotifyIconW",
+            "ShowWindow",
+            "TrackPopupMenu",
+            "TranslateMessage",
+            "lstrcpyW",
+            "autopsy_window",
+        ]
+        windows: Link {
+            libs: ["user32", "gdi32", "shell32", "dwmapi"]
+        }
+    }
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+    ]
+}

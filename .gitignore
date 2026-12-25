@@ -1,0 +1,14 @@
+.blood/
+.build/
+dist/
+film/.film/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/autopsy
+# The files of a release belong in the repository.
+!release/**

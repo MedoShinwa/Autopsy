@@ -1,0 +1,116 @@
+/// Fetches a page for an AI and turns it into plain, structured text.
+namespace autopsy
+
+pub struct Page { pub url: str, pub title: str, pub text: str, pub total: u64 }
+
+priv const SKIP: [str; 12] = ["script", "style", "noscript", "template", "svg", "nav", "header", "footer", "aside", "form", "button", "iframe"]
+
+/// The text of `d` a person would read: headings, paragraphs, lists and tables, without menus.
+pub fn readable(d: autopsy.dom.Dom) -> str {
+    let root: u64 = 0
+    let most: u64 = 0
+    // The longest <article> or <main>, when the page has one worth reading.
+    for tag in ["article", "main"] {
+        for i in d.all(0, tag, "") {
+            let n = d.text(i).len()
+            if n > most { most = n; root = i }
+        }
+        if most > 600 { break }
+    }
+    if most < 200 { root = d.first(0, "body", "") ?? 0 }
+    let out: str = ""
+    walk(d, root, mut out)
+    let lines: Vec<str> = []
+    for line in out.split("\n") {
+        let t = autopsy.dom.squeeze(line)
+        if t.is_empty() { continue }
+        if !lines.is_empty() && lines[lines.len() - 1] == t { continue }
+        lines.push(t)
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn walk(d: autopsy.dom.Dom, root: u64, mut out: str) {
+    let i = root
+    let end = d.end(root)
+    while i < end {
+        let skip = false
+        for s in SKIP { if i != root && d.is_tag(i, s) { skip = true } }
+        if skip || (d.attr(i, "aria-hidden") ?? "") == "true" { i = std.num.max(d.end(i), i + 1); continue }
+        if d.is_text(i) {
+            out.push(d.raw_text(i))
+        } else if d.is_tag(i, "h1") {
+            out.push("\n# ")
+        } else if d.is_tag(i, "h2") {
+            out.push("\n## ")
+        } else if d.is_tag(i, "h3") || d.is_tag(i, "h4") {
+            out.push("\n### ")
+        } else if d.is_tag(i, "li") {
+            out.push("\n- ")
+        } else if d.is_tag(i, "td") || d.is_tag(i, "th") {
+            out.push(" | ")
+        } else if !d.is_inline(i) {
+            out.push("\n")
+        }
+        i += 1
+    }
+}
+
+/// Reads `url` for an AI: `count` bytes of text starting at `from`.
+pub fn read_page(url: str, from: u64, count: u64, cfg: Settings) -> Page
+    needs { autopsy.net.Wire } fails { Failed }
+{
+    if !is_web_url(url) { fail Failed { why: .Changed, detail: "that is not a web address" } }
+    let routes = cfg.routes()
+    let last = Failed { why: .Network, detail: "no route" }
+    for r in routes {
+        match (try fetch_text(url, r)) {
+            .Ok(p) => {
+                let total = p.text.len()
+                let a = p.text.floor_char_boundary(std.num.min(from, total))
+                let b = p.text.floor_char_boundary(std.num.min(a + count, total))
+                return Page { url: p.url.clone(), title: p.title.clone(), text: autopsy.net.cut(p.text, a, b), total }
+            },
+            .Err(e) => {
+                let final = e.why is .Changed
+                last = move e
+                if final { break }
+            },
+        }
+    }
+    fail last
+}
+
+priv fn fetch_text(start: str, route: autopsy.net.Route) -> Page needs { autopsy.net.Wire } fails { Failed } {
+    let url = start.clone()
+    let hash = url.find("#") ?? url.len()
+    url = autopsy.net.cut(url, 0, hash)
+    for _ in 0..6u64 {
+        let call = autopsy.net.Call {
+            url: url.clone(), timeout_ms: 12_000, max_bytes: 4_000_000,
+            headers: "User-Agent: $BROWSER\r\nAccept: text/html,application/xhtml+xml,text/plain;q=0.9,application/json;q=0.8,*/*;q=0.1\r\nAccept-Language: en-US,en;q=0.7\r\n",
+        }
+        let a = autopsy.net.Wire.send(call, route) catch { e => fail from_net(e) }
+        if a.status >= 300 && a.status < 400 && a.status != 304 {
+            let next = join_url(url, a.header("Location"))
+            if !is_web_url(next) { fail Failed { why: .Changed, detail: "a redirect to nowhere" } }
+            url = next
+            continue
+        }
+        if a.status >= 400 {
+            judge(a)?
+        }
+        let kind = std.text.ascii_lower_str(a.header("Content-Type"))
+        if kind.contains("html") || kind.contains("xml") || kind.is_empty() {
+            let d = autopsy.dom.parse(move a.body)
+            let title: str = match d.first(0, "title", "") { .Some(t) => d.text(t), .None => "" }
+            let text = readable(d)
+            return Page { url, title: clip(title, 200), text, total: 0 }
+        }
+        if kind.starts_with("text/") || kind.contains("json") || kind.contains("javascript") {
+            return Page { url, title: "", text: std.text.from_utf8_lossy(a.body), total: 0 }
+        }
+        fail Failed { why: .Changed, detail: "the address holds ${clip(kind, 60)}, not text" }
+    }
+    fail Failed { why: .Changed, detail: "too many redirects" }
+}

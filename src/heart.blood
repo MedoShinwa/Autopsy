@@ -1,0 +1,445 @@
+/// The search itself: asks several engines at once, replaces the ones that refuse, and mixes what
+/// comes back.
+namespace autopsy
+
+/// What the owner decided, read once at start.
+pub struct Settings {
+    pub listen: str = "127.0.0.1"
+    pub port: u16 = 8866
+    /// Engines asked at the same time.
+    pub fan_out: u64 = 3
+    pub timeout_ms: u64 = 4500
+    pub cache_minutes: u64 = 30
+    pub cache_mb: u64 = 4
+    /// Whether requests may leave without a proxy.
+    pub direct: bool = true
+    pub proxies: Vec<autopsy.net.Route> = []
+    pub keys: Vec<(str, str)> = []
+    pub off: Vec<str> = []
+    pub workers: u64 = 4
+    pub allow_origins: Vec<str> = []
+    /// Whether the search box asks DuckDuckGo or Wikipedia for suggestions while someone types.
+    pub suggestions: bool = true
+}
+
+pub fn Settings.routes(s: Settings) -> Vec<autopsy.net.Route> {
+    let out: Vec<autopsy.net.Route> = []
+    if s.direct || s.proxies.is_empty() { out.push(autopsy.net.Route.direct()) }
+    for p in s.proxies { out.push(p.clone()) }
+    out
+}
+
+pub fn Settings.limits(s: Settings) -> Limits { Limits { timeout_ms: s.timeout_ms, keys: s.keys.clone() } }
+
+/// One merged result.
+pub struct Ranked {
+    pub hit: Hit
+    /// Engine names, best placed first.
+    pub engines: Vec<str>
+    pub positions: Vec<u64>
+    pub score: f64
+}
+
+/// How one engine did in one search.
+pub struct Sample {
+    pub engine: str
+    pub label: str
+    pub route: str
+    pub hits: u64 = 0
+    pub ms: u64 = 0
+    pub clot: Option<Clot> = .None
+    pub detail: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum Age { Fresh, Cached, Stale }
+
+pub struct Found {
+    pub results: Vec<Ranked> = []
+    pub suggestions: Vec<str> = []
+    pub card: Option<Card> = .None
+    pub samples: Vec<Sample> = []
+    pub ms: u64 = 0
+    pub age: Age = .Fresh
+    /// No engine could be reached at all.
+    pub offline: bool = false
+    /// Seconds until an engine is ready again, when all of them rest.
+    pub wait: u64 = 0
+}
+
+/// State shared by every search: engine health, the cache, and searches under way.
+pub shareable service Heart {
+    fn pick(h: Hunt) -> Option<Pick>
+    fn report(row: u64, route: str, outcome: Outcome)
+    /// The first of `routes` over which row `row` may be asked now.
+    fn ready(row: u64, routes: Vec<str>) -> Option<u64>
+    fn soonest(h: Hunt) -> u64
+    fn recall(key: str, max_age_s: u64) -> Option<Found>
+    fn store(key: str, found: Found)
+    /// Whether this caller should do the search. `false` means someone else already is.
+    fn begin(key: str) -> bool
+    fn done(key: str)
+    fn vitals() -> Vitals
+    fn revive()
+}
+
+/// A snapshot for the status page.
+pub struct Vitals {
+    pub now: u64
+    pub pulses: Vec<Pulse>
+    pub cached: u64
+    pub cached_kb: u64
+    pub searches: u64
+    pub from_cache: u64
+    pub up_s: u64
+}
+
+priv struct Entry { key: str, at: u64, used: u64, size: u64, found: Found }
+
+priv struct Memory {
+    started: u64
+    body: Body = Body {}
+    bank: Vec<Entry> = []
+    size: u64 = 0
+    flying: Vec<str> = []
+    searches: u64 = 0
+    from_cache: u64 = 0
+}
+
+priv fn memory_new() -> std.sync.Shared<std.sync.Mutex<Memory>> needs { std.sys.Clock } {
+    std.sync.Shared.new_mutex(Memory { started: std.sys.Clock.now() })
+}
+
+priv fn memory_drop(move m: std.sync.Shared<std.sync.Mutex<Memory>>) { std.sync.Shared.release_mutex(move m) }
+
+priv fn found_size(f: Found) -> u64 {
+    let n: u64 = 400
+    for r in f.results { n += 260 + r.hit.url.len() + r.hit.title.len() + r.hit.text.len() + r.hit.thumb.len() + r.hit.image.len() }
+    for s in f.suggestions { n += 24 + s.len() }
+    n + f.samples.len() * 160
+}
+
+pub layer Heart.Beating(cache_bytes: u64): Heart needs { std.sys.Clock } {
+    let mem: std.sync.Shared<std.sync.Mutex<Memory>> = memory_new()
+    defer memory_drop(move mem)
+
+    fn pick(h: Hunt) -> Option<Pick> {
+        let now = std.sys.Clock.now()
+        std.sync.Shared.with_mutex(mem, { mut m => m.body.pick(now, h) })
+    }
+    fn report(row: u64, route: str, outcome: Outcome) {
+        let now = std.sys.Clock.now()
+        std.sync.Shared.with_mutex(mem, { mut m => m.body.report(now, row, route, outcome) })
+    }
+    fn ready(row: u64, routes: Vec<str>) -> Option<u64> {
+        let now = std.sys.Clock.now()
+        std.sync.Shared.with_mutex(mem, { m => m.body.ready(now, row, routes) })
+    }
+    fn soonest(h: Hunt) -> u64 {
+        let now = std.sys.Clock.now()
+        std.sync.Shared.with_mutex(mem, { m => m.body.soonest(now, h) })
+    }
+    fn recall(key: str, max_age_s: u64) -> Option<Found> {
+        let now = std.sys.Clock.now()
+        std.sync.Shared.with_mutex(mem, { mut m => bank_recall(mut m, key, now, max_age_s) })
+    }
+    fn store(key: str, found: Found) {
+        let now = std.sys.Clock.now()
+        std.sync.Shared.with_mutex(mem, { mut m => bank_store(mut m, key, now, found.clone(), cache_bytes) })
+    }
+    fn begin(key: str) -> bool {
+        std.sync.Shared.with_mutex(mem, { mut m =>
+            if m.flying.contains(key) {
+                false
+            } else {
+                m.flying.push(key.clone())
+                m.searches += 1
+                true
+            }
+        })
+    }
+    fn done(key: str) { std.sync.Shared.with_mutex(mem, { mut m => m.flying.retain { k => k != key } }) }
+    fn vitals() -> Vitals {
+        let now = std.sys.Clock.now()
+        std.sync.Shared.with_mutex(mem, { m => Vitals {
+            now, pulses: m.body.pulses.clone(), cached: m.bank.len(), cached_kb: m.size / 1000,
+            searches: m.searches, from_cache: m.from_cache, up_s: (now - m.started) / 1_000_000_000,
+        } })
+    }
+    fn revive() { std.sync.Shared.with_mutex(mem, { mut m => m.body.pulses = [] }) }
+}
+
+priv fn bank_recall(mut m: Memory, key: str, now: u64, max_age_s: u64) -> Option<Found> {
+    for i in 0..m.bank.len() {
+        if m.bank[i].key == key {
+            if now - std.num.min(m.bank[i].at, now) > max_age_s * 1_000_000_000 { return .None }
+            m.bank[i].used = now
+            m.from_cache += 1
+            return .Some(m.bank[i].found.clone())
+        }
+    }
+    .None
+}
+
+priv fn bank_store(mut m: Memory, key: str, now: u64, move found: Found, cap: u64) {
+    let size = found_size(found) + key.len()
+    if size > cap / 4 { return }
+    let kept: Vec<Entry> = []
+    let old = std.mem.replace(mut m.bank, [])
+    m.size = 0
+    for e in move old {
+        if e.key != key {
+            m.size += e.size
+            kept.push(move e)
+        }
+    }
+    while m.size + size > cap && !kept.is_empty() {
+        let oldest: u64 = 0
+        for i in 0..kept.len() { if kept[i].used < kept[oldest].used { oldest = i } }
+        m.size -= kept[oldest].size
+        let _ = try kept.swap_remove(oldest)
+    }
+    kept.push(Entry { key: key.clone(), at: now, used: now, size, found: move found })
+    m.size += size
+    m.bank = move kept
+}
+
+/// What a task sends back to the search that started it.
+priv struct Flow {
+    row: u64
+    route: u64
+    ms: u64
+    drawn: Drawn
+    clot: Option<Clot>
+    detail: str
+    /// The task has nothing more to send.
+    last: bool
+}
+
+
+/// The longest one search may take, and when "enough" is good enough.
+priv const HARD_NS: u64 = 12_000_000_000
+priv const SOFT_NS: u64 = 2_500_000_000
+
+/// Answers `ask` from the cache or the engines.
+pub fn search(ask: Ask, cfg: Settings) -> Found
+    needs { autopsy.net.Wire, Jar, Heart, std.sys.Clock, std.tasks.Tasks }
+{
+    let key = ask.key()
+    let fresh_s = cfg.cache_minutes * 60
+    if Heart.recall(key, fresh_s) is .Some(f) { return Found { age: .Cached, ms: 0, ..f } }
+    if !Heart.begin(key) {
+        // The same search is under way, for example from several AI agents. Wait for its answer.
+        for _ in 0..240u64 {
+            std.sys.Clock.sleep(std.time.millis(50))
+            if Heart.recall(key, fresh_s) is .Some(f) { return Found { age: .Cached, ..f } }
+            if Heart.begin(key) { break }
+        }
+    }
+    let found = hunt(ask, cfg, false)
+    if found.results.is_empty() && !found.offline && ask.only.is_empty() {
+        let again = hunt(ask, cfg, true)
+        again.samples = joined(found.samples, again.samples)
+        found = again
+    }
+    if found.results.is_empty() {
+        if Heart.recall(key, 86_400 * 7) is .Some(old) {
+            Heart.done(key)
+            return Found { age: .Stale, samples: found.samples, offline: found.offline, wait: found.wait, ..old }
+        }
+    } else {
+        Heart.store(key, found)
+    }
+    Heart.done(key)
+    found
+}
+
+priv fn joined(a: Vec<Sample>, b: Vec<Sample>) -> Vec<Sample> {
+    let out = a.clone()
+    for s in b { out.push(s.clone()) }
+    out
+}
+
+priv fn keys_set(cfg: Settings) -> Vec<str> {
+    let out: Vec<str> = []
+    for (k, v) in cfg.keys { if !v.is_empty() { out.push(k.clone()) } }
+    out
+}
+
+priv fn hunt_for(ask: Ask, cfg: Settings, names: Vec<str>, tried: Vec<Pick>, desperate: bool) -> Hunt {
+    let full = ask.clone()
+    if full.only.is_empty() { for o in cfg.off { full.skip.push(o.clone()) } }
+    Hunt { ask: full, routes: names.clone(), keys: keys_set(cfg), tried: tried.clone(), desperate }
+}
+
+priv fn hunt(ask: Ask, cfg: Settings, desperate: bool) -> Found
+    needs { autopsy.net.Wire, Jar, Heart, std.sys.Clock, std.tasks.Tasks }
+{
+    let t0 = std.sys.Clock.now()
+    let routes = cfg.routes()
+    let names: Vec<str> = []
+    for r in routes { names.push(r.name.clone()) }
+    let base = hunt_for(ask, cfg, names, [], desperate)
+    let limits = cfg.limits()
+    let tried: std.sync.Shared<std.sync.Mutex<Vec<Pick>>> = std.sync.Shared.new_mutex<Vec<Pick>>([])
+    let flows: std.sync.Channel<Flow> = std.sync.Channel.unbounded<Flow>()
+
+    let slots: u64 = 0
+    let extra: Vec<u64> = []
+    for i in 0..DONORS.len() {
+        if !base.wants(i) || !can_answer(i, ask) { continue }
+        if DONORS[i].always { if !desperate { extra.push(i) } } else { slots += 1 }
+    }
+    slots = std.num.min(slots, if desperate { 2 } else if ask.only.is_empty() { std.num.clamp(cfg.fan_out, 1, 8) } else { 8 })
+    let running = slots + extra.len()
+
+    let got: Vec<Flow> = []
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..slots {
+            let t = fork { slot(base, routes, limits, tried, flows, t0) }
+            tasks.push_linear(move t)
+        }
+        for k in 0..extra.len() {
+            let row = extra[k]
+            let t = fork { side(row, base.ask, routes, names, limits, flows) }
+            tasks.push_linear(move t)
+        }
+        let left = running
+        let hits: u64 = 0
+        while left > 0 {
+            let spent = std.sys.Clock.now() - t0
+            if spent > HARD_NS || (spent > SOFT_NS && hits >= 10) { break }
+            let step = if hits >= 10 && spent < SOFT_NS { SOFT_NS - spent + 1_000_000 } else { 100_000_000 }
+            match move flows.recv_timeout(step) {
+                .Ok(f) => {
+                    if f.last { left -= 1 }
+                    if !DONORS[f.row].always { hits += f.drawn.hits.len() }
+                    got.push(move f)
+                },
+                .Err(_) => (),
+            }
+        }
+        std.tasks.scope_token().cancel()
+        Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move tasks) { move t => t.join_ok() }
+    }
+    std.sync.Channel.close(flows)
+    let rest: Vec<Flow> = std.sync.Channel.into_vec(move flows)
+    for f in move rest { got.push(move f) }
+    let asked = std.sync.Shared.with_mutex(tried, { t => t.clone() })
+    std.sync.Shared.release_mutex(move tried)
+
+    let found = mix(got, names, ask)
+    found.ms = (std.sys.Clock.now() - t0) / 1_000_000
+    // Network trouble is only an engine's fault when something else got through.
+    let reached = got.any({ f => (f.clot is .None && !f.last) || f.clot is .Some(.Limited(_) | .Captcha | .Denied | .Changed) })
+    for f in got {
+        if f.clot is .Some(.Network) && reached { Heart.report(f.row, names[f.route], .Clotted(.Network)) }
+    }
+    found.offline = !reached && got.any({ f => f.clot is .Some(.Network) })
+    if found.results.is_empty() { found.wait = Heart.soonest(hunt_for(ask, cfg, names, asked, false)) }
+    found
+}
+
+/// One place in a search. It asks the best engine left, and moves on until one answers.
+priv fn slot(
+    base: Hunt,
+    routes: Vec<autopsy.net.Route>,
+    limits: Limits,
+    tried: std.sync.Shared<std.sync.Mutex<Vec<Pick>>>,
+    flows: std.sync.Channel<Flow>,
+    t0: u64,
+) needs { autopsy.net.Wire, Jar, Heart, std.sys.Clock, std.tasks.Tasks } {
+    let row: u64 = 0
+    for _ in 0..6u64 {
+        if std.tasks.scope_cancelled() || std.sys.Clock.now() - t0 > HARD_NS - 3_000_000_000 { break }
+        let next: Option<Pick> = std.sync.Shared.with_mutex(tried, { mut t =>
+            let p = Heart.pick(Hunt { ask: base.ask.clone(), routes: base.routes.clone(), keys: base.keys.clone(), tried: t.clone(), desperate: base.desperate })
+            if p is .Some(x) { t.push(x) }
+            p
+        })
+        let .Some(p) = next else { break }
+        row = p.row
+        if p.wait_ms > 0 { std.tasks.sleep(std.time.millis(p.wait_ms.to_i64())) ?? () }
+        if std.tasks.scope_cancelled() { break }
+        if ask_one(p.row, p.route, base.ask, routes, limits, flows) { break }
+    }
+    let _ = flows.try_send(Flow { row, route: 0, ms: 0, drawn: Drawn {}, clot: .None, detail: "", last: true })
+}
+
+/// An engine asked beside the others, once.
+priv fn side(row: u64, ask: Ask, routes: Vec<autopsy.net.Route>, names: Vec<str>, limits: Limits, flows: std.sync.Channel<Flow>)
+    needs { autopsy.net.Wire, Jar, Heart, std.sys.Clock, std.tasks.Tasks }
+{
+    if Heart.ready(row, names) is .Some(r) { let _ = ask_one(row, r, ask, routes, limits, flows) }
+    let _ = flows.try_send(Flow { row, route: 0, ms: 0, drawn: Drawn {}, clot: .None, detail: "", last: true })
+}
+
+/// Asks once and sends the outcome. `true` when it brought results.
+priv fn ask_one(row: u64, route: u64, ask: Ask, routes: Vec<autopsy.net.Route>, limits: Limits, flows: std.sync.Channel<Flow>) -> bool
+    needs { autopsy.net.Wire, Jar, Heart, std.sys.Clock, std.tasks.Tasks }
+{
+    let from = std.sys.Clock.now()
+    let got = try draw(row, ask, routes[route], limits)
+    if std.tasks.scope_cancelled() { return true }
+    let ms = (std.sys.Clock.now() - from) / 1_000_000
+    match move got {
+        .Ok(drawn) => {
+            let n = drawn.hits.len()
+            Heart.report(row, routes[route].name, .Flowed { hits: n, ms })
+            let _ = flows.try_send(Flow { row, route, ms, drawn: move drawn, clot: .None, detail: "", last: false })
+            n > 0
+        },
+        .Err(f) => {
+            if !(f.why is .Network) { Heart.report(row, routes[route].name, .Clotted(f.why)) }
+            let _ = flows.try_send(Flow { row, route, ms, drawn: Drawn {}, clot: .Some(f.why), detail: f.detail.clone(), last: false })
+            false
+        },
+    }
+}
+
+/// Merges the engines' lists. A page several engines agree on rises.
+priv fn mix(flows: Vec<Flow>, routes: Vec<str>, ask: Ask) -> Found {
+    let out = Found {}
+    let keys: Map<str, u64> = Map.new()
+    for f in flows {
+        if f.last { continue }
+        out.samples.push(Sample {
+            engine: DONORS[f.row].name.clone(), label: DONORS[f.row].label.clone(), route: routes[f.route].clone(),
+            hits: f.drawn.hits.len(), ms: f.ms, clot: f.clot, detail: f.detail.clone(),
+        })
+        for s in f.drawn.suggestions {
+            if out.suggestions.len() < 8 && !out.suggestions.contains(s) && std.text.lower(s) != std.text.lower(ask.q) { out.suggestions.push(s.clone()) }
+        }
+        if out.card is .None && f.drawn.card is .Some(c) { out.card = .Some(c.clone()) }
+        for i in 0..f.drawn.hits.len() {
+            let hit = f.drawn.hits[i].clone()
+            let points = DONORS[f.row].weight.to_f64() / (i + 5).to_f64()
+            // Two pictures can sit on one page, so pictures are told apart by their own address.
+            let id = if hit.image.is_empty() { same_page_key(hit.url) } else { same_page_key(hit.image) }
+            match keys.lookup(id) {
+                .Some(at) => {
+                    if !out.results[at].engines.contains(DONORS[f.row].name) {
+                        out.results[at].engines.push(DONORS[f.row].name.clone())
+                        out.results[at].positions.push(i + 1)
+                        out.results[at].score += points
+                        if hit.text.len() > out.results[at].hit.text.len() { out.results[at].hit.text = hit.text.clone() }
+                        if out.results[at].hit.thumb.is_empty() { out.results[at].hit.thumb = hit.thumb.clone() }
+                        if out.results[at].hit.date.is_empty() { out.results[at].hit.date = hit.date.clone() }
+                        if hit.url.starts_with("https:") && out.results[at].hit.url.starts_with("http:") { out.results[at].hit.url = clean_url(hit.url) }
+                    }
+                },
+                .None => {
+                    keys.insert(id, out.results.len())
+                    out.results.push(Ranked { hit: Hit { url: clean_url(hit.url), ..hit }, engines: [DONORS[f.row].name.clone()], positions: [i + 1], score: points })
+                },
+            }
+        }
+    }
+    for r in mut out.results {
+        let n = r.engines.len()
+        r.score = r.score * (1.0 + 0.35 * (n - 1).to_f64())
+    }
+    out.results.sort_by { a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal } }
+    out
+}

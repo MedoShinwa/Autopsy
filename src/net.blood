@@ -1,0 +1,146 @@
+/// One HTTP exchange at a time, straight out or through a proxy the owner configured.
+///
+/// `Wire` is the only way Autopsy talks to the internet, so tests replace it with canned answers.
+/// `Wire.Live` speaks HTTP/1.1 over TLS 1.3, keeps a few idle connections open to save handshakes,
+/// and never reaches private addresses.
+namespace autopsy.net
+
+/// How a request leaves this machine.
+@derive(Eq, Show)
+pub enum Via {
+    Direct
+    HttpProxy { host: str, port: u16, auth: str }
+    Socks5 { host: str, port: u16, user: str, pass: str }
+}
+
+/// A named way out. `name` never contains the proxy's credentials.
+@derive(Eq, Show)
+pub struct Route {
+    pub name: str
+    pub via: Via
+}
+
+pub fn Route.direct() -> Route { Route { name: "direct", via: .Direct } }
+
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    BadUrl
+    Dns
+    Private
+    Connect
+    /// The proxy itself does not work.
+    Proxy
+    /// The proxy works, but will not go to this address.
+    Refused
+    Tls
+    Timeout
+    Broken
+    TooLarge
+}
+
+@derive(Eq, Show)
+pub struct NetError {
+    pub fault: Fault
+    pub detail: str
+}
+
+/// `headers` holds whole `Name: value\r\n` lines.
+pub struct Call {
+    pub url: str
+    pub post: bool = false
+    pub headers: str = ""
+    pub body: str = ""
+    pub timeout_ms: u64 = 5000
+    pub max_bytes: u64 = 3_000_000
+}
+
+pub fn Call.get(url: str) -> Call { Call { url: url.clone() } }
+
+pub struct Answer {
+    pub status: u16
+    pub headers: str
+    pub body: Vec<u8>
+}
+
+/// The first `name` header, or `""`.
+pub fn Answer.header(a: Answer, name: str) -> str { header_in(a.headers, name) }
+
+/// Every value of `name` in `headers`, first to last.
+pub fn header_all(headers: str, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bs: [u8] = headers
+    let at: u64 = 0
+    while at < bs.len() {
+        let end = std.bytes.find(bs, at, bs.len(), b"\r\n")
+        let colon = std.bytes.find_byte(bs, at, end, ':')
+        if colon < end && colon - at == name.len() && std.bytes.eq_ignore_ascii_case(bs, at, colon, name) {
+            out.push(std.text.from_utf8_lossy(bs[colon + 1..end]).trim())
+        }
+        at = end + 2
+    }
+    out
+}
+
+pub fn header_in(headers: str, name: str) -> str {
+    let all = header_all(headers, name)
+    if all.is_empty() { "" } else { all[0].clone() }
+}
+
+pub shareable service Wire {
+    fn send(call: Call, route: Route) -> Answer fails { NetError };
+}
+
+/// Reads a proxy setting such as `socks5://127.0.0.1:9050` or `http://user:pass@10.0.0.2:8080`.
+pub fn parse_proxy(spec: str) -> Route fails { NetError } {
+    let bad = NetError { fault: .Proxy, detail: "expected socks5://host:port or http://host:port" }
+    let text = spec.trim()
+    let mark = text.find("://") ?? { fail bad }
+    let scheme = std.text.ascii_lower_str(cut(text, 0, mark))
+    let rest: str = text[mark + 3..].clone()
+    while rest.ends_with("/") { rest = rest[0..rest.len() - 1].clone() }
+    let user: str = ""
+    let pass: str = ""
+    let split = rfind_byte(rest, '@')
+    if split < rest.len() {
+        let cred: str = rest[0..split].clone()
+        rest = rest[split + 1..].clone()
+        let colon = cred.find(":") ?? cred.len()
+        user = unescape(cut(cred, 0, colon))
+        if colon < cred.len() { pass = unescape(cut(cred, colon + 1, cred.len())) }
+    }
+    let colon = rfind_byte(rest, ':')
+    if colon == 0 || colon >= rest.len() { fail bad }
+    let host: str = rest[0..colon].clone()
+    if host.starts_with("[") && host.ends_with("]") { host = host[1..host.len() - 1].clone() }
+    let port = std.num.parse_u64(rest[colon + 1..]) ?? { fail bad }
+    if port == 0 || port > 65535 || user.len() > 255 || pass.len() > 255 { fail bad }
+    let kind: str = if scheme == "http" { "http" } else { "socks5" }
+    let name = "$kind $host:$port"
+    if scheme == "http" {
+        let auth: str = if user.is_empty() { "" } else { std.enc.base64_str("$user:$pass", .Standard) }
+        return Route { name, via: .HttpProxy { host, port: port.to_u16(), auth } }
+    }
+    if scheme == "socks5" || scheme == "socks5h" || scheme == "socks" {
+        return Route { name, via: .Socks5 { host, port: port.to_u16(), user, pass } }
+    }
+    fail bad
+}
+
+/// An owned copy of `s[from..to]`.
+pub fn cut(s: str, from: u64, to: u64) -> str { s[from..to].clone() }
+
+priv fn unescape(s: str) -> str {
+    let out: str = ""
+    std.url.decode_segment(s, mut out) ?? { return s.clone() }
+    out
+}
+
+priv fn rfind_byte(s: str, b: u8) -> u64 {
+    let bs: [u8] = s
+    let i = bs.len()
+    while i > 0 {
+        i -= 1
+        if bs[i] == b { return i }
+    }
+    bs.len()
+}

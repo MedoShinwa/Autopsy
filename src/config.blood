@@ -1,0 +1,190 @@
+/// The settings file: `name = value` lines with a comment above each one.
+namespace autopsy.config
+
+priv const TEMPLATE: str = r#"# Autopsy settings. Restart Autopsy after changing this file.
+# Lines that start with # are explanations. Lists are separated by commas.
+
+# Who can reach the server.
+#   127.0.0.1  only this computer
+#   0.0.0.0    every device on your network, or on your Tailscale network
+# There is no password, so do not open it to the internet.
+listen = 127.0.0.1
+port = 8866
+
+# ---- Avoiding "too many requests" ----
+
+# How many engines one search asks at once. An engine that refuses is replaced
+# in the same search. Fewer means fewer requests to each engine.
+engines_per_search = 3
+
+# Other ways out, used when an engine limits your own connection. Most VPN apps
+# offer a SOCKS5 port. You can list several.
+#   Tor:                       socks5://127.0.0.1:9050
+#   Cloudflare WARP (proxy mode): socks5://127.0.0.1:40000
+#   With a login:              socks5://user:password@10.0.0.2:1080
+#   An HTTP proxy:             http://10.0.0.2:8080
+proxies =
+
+# yes: use your own connection first and proxies when it is limited.
+# no: send everything through the proxies.
+use_own_connection = yes
+
+# Engines with an official API. They need a key and then never ask for a CAPTCHA.
+#   https://api-dashboard.search.brave.com
+#   https://about.marginalia-search.com/article/api/
+brave_key =
+marginalia_key =
+
+# Engines to leave out, for example: yahoo, bing
+engines_off =
+
+# ---- Speed and memory ----
+
+# Repeated searches are answered from memory for this long.
+cache_minutes = 30
+cache_megabytes = 4
+
+# How long to wait for one engine, in milliseconds.
+engine_timeout = 4500
+
+# Searches that can run at the same time.
+workers = 4
+
+# ---- Other ----
+
+# Ask DuckDuckGo or Wikipedia for suggestions while you type.
+suggestions = yes
+
+# Web pages that may call this server, besides pages on your own network.
+# For example: https://chat.example.com
+allow_origins =
+"#
+
+pub fn template() -> str { TEMPLATE.clone() }
+
+/// Settings as read, and what was wrong with them.
+pub struct Loaded {
+    pub settings: autopsy.Settings
+    pub problems: Vec<str> = []
+}
+
+priv fn yes(v: str) -> Option<bool> {
+    match std.text.ascii_lower_str(v) { "yes" | "true" | "on" | "1" => .Some(true), "no" | "false" | "off" | "0" => .Some(false), _ => .None }
+}
+
+priv fn items(v: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in v.split(",") { if !part.trim().is_empty() { out.push(part.trim()) } }
+    out
+}
+
+/// Reads the file's text. Wrong lines are reported and skipped, so a typo never stops the server.
+pub fn parse(text: str) -> Loaded {
+    let s = autopsy.Settings {}
+    let bad: Vec<str> = []
+    let row: u64 = 0
+    for raw in text.split("\n") {
+        row += 1
+        let line = raw.replace("\u{feff}", "").trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let eq = line.find("=") ?? { bad.push("line $row: expected name = value"); continue }
+        let name = std.text.ascii_lower_str(autopsy.net.cut(line, 0, eq).trim())
+        let value = autopsy.net.cut(line, eq + 1, line.len()).trim()
+        if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") { value = autopsy.net.cut(value, 1, value.len() - 1) }
+        let wrong = "line $row: \"${autopsy.clip(value, 60)}\" does not work for $name"
+        match name {
+            "listen" => if autopsy.server.listen_addr(value) is .Some(_) { s.listen = if value == "localhost" { "127.0.0.1" } else { value } } else { bad.push(wrong) }
+            "port" => { if whole(value, 1, 65535) is .Some(n) { s.port = n.to_u16() } else { bad.push(wrong) } }
+            "engines_per_search" => { if whole(value, 1, 8) is .Some(n) { s.fan_out = n } else { bad.push(wrong) } }
+            "cache_minutes" => { if whole(value, 0, 10_080) is .Some(n) { s.cache_minutes = n } else { bad.push(wrong) } }
+            "cache_megabytes" => { if whole(value, 1, 512) is .Some(n) { s.cache_mb = n } else { bad.push(wrong) } }
+            "engine_timeout" => { if whole(value, 500, 20_000) is .Some(n) { s.timeout_ms = n } else { bad.push(wrong) } }
+            "workers" => { if whole(value, 1, 32) is .Some(n) { s.workers = n } else { bad.push(wrong) } }
+            "use_own_connection" => { if yes(value) is .Some(b) { s.direct = b } else { bad.push(wrong) } }
+            "suggestions" => { if yes(value) is .Some(b) { s.suggestions = b } else { bad.push(wrong) } }
+            "proxies" => for one in items(value) {
+                match (try autopsy.net.parse_proxy(one)) {
+                    .Ok(r) => s.proxies.push(move r)
+                    .Err(e) => bad.push("line $row: a proxy looks wrong, ${e.detail}")
+                }
+            }
+            "brave_key" => { if !value.is_empty() { s.keys.push(("brave", header_safe(value))) } }
+            "marginalia_key" => { if !value.is_empty() { s.keys.push(("marginalia", header_safe(value))) } }
+            "engines_off" => for one in items(value) {
+                match autopsy.donor_at(one) { .Some(i) => s.off.push(autopsy.DONORS[i].name.clone()), .None => bad.push("line $row: there is no engine called ${autopsy.clip(one, 40)}") }
+            }
+            "allow_origins" => for one in items(value) { s.allow_origins.push(if one.ends_with("/") { autopsy.net.cut(one, 0, one.len() - 1) } else { one.clone() }) }
+            _ => bad.push("line $row: there is no setting called ${autopsy.clip(name, 40)}")
+        }
+    }
+    if !s.direct && s.proxies.is_empty() {
+        bad.push("use_own_connection is no but there are no proxies, so your own connection is used")
+        s.direct = true
+    }
+    Loaded { settings: s, problems: bad }
+}
+
+priv fn whole(v: str, least: u64, most: u64) -> Option<u64> {
+    let .Some(n) = autopsy.number(v) else { return .None }
+    if n < least || n > most { .None } else { .Some(n) }
+}
+
+/// Keys go into request headers, so nothing but printable characters may pass.
+priv fn header_safe(v: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bs: [u8] = v
+    for b in bs { if b > 32 && b < 127 { out.push_byte(b) } }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Where the settings file lives on this system.
+pub fn default_path() -> str needs { std.sys.Env } {
+    if std.os.target() is .Windows {
+        let base = std.sys.Env.var("APPDATA") ?? "."
+        return "$base\\Autopsy\\autopsy.conf"
+    }
+    let home = std.sys.Env.var("HOME") ?? "."
+    let base = std.sys.Env.var("XDG_CONFIG_HOME") ?? "$home/.config"
+    if base.is_empty() { base = "$home/.config" }
+    "$base/autopsy/autopsy.conf"
+}
+
+/// Everything before the last separator. Windows uses both kinds.
+pub fn folder_of(path: str) -> str {
+    let end: u64 = 0
+    let b = std.bytes.of_str(path)
+    for i in 0..b.len() { if b[i] == '/' || b[i] == '\\' { end = i } }
+    if end == 0 { return "" }
+    autopsy.net.cut(path, 0, end)
+}
+
+/// Makes a folder and the ones above it.
+priv fn make_folder(folder: str) needs { std.sys.Fs } {
+    if folder.is_empty() || folder.ends_with(":") || (std.sys.Fs.exists(folder) ?? false) { return }
+    make_folder(folder_of(folder))
+    std.sys.Fs.create_dir_mode(folder, 0o700) ?? ()
+}
+
+/// Whether the app's window has never been opened before. A small file next to the settings remembers it.
+pub fn first_window(settings: str) -> bool needs { std.sys.Fs } {
+    let folder = folder_of(settings)
+    let mark = "$folder/window-shown"
+    if std.sys.Fs.exists(mark) ?? false { return false }
+    make_folder(folder)
+    std.sys.write_text(mark, "Autopsy opens its window only once. Delete this file to see it again at the next start.\r\n") ?? ()
+    true
+}
+
+/// Reads `path`, writing the explained template there first when it does not exist.
+pub fn load(path: str, create: bool) -> Loaded needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        if create {
+            make_folder(folder_of(path))
+            let text: str = if std.os.target() is .Windows { TEMPLATE.replace("\n", "\r\n") } else { TEMPLATE.clone() }
+            std.sys.write_text(path, text) ?? { return Loaded { settings: autopsy.Settings {}, problems: ["cannot write $path"] } }
+        }
+        return Loaded { settings: autopsy.Settings {} }
+    }
+    let text = std.sys.Fs.read_text(path) catch { _ => return Loaded { settings: autopsy.Settings {}, problems: ["cannot read $path"] } }
+    parse(text)
+}

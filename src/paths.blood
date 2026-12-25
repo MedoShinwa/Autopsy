@@ -1,0 +1,133 @@
+/// Reads values out of JSON answers by the paths in [[DONORS]].
+namespace autopsy
+
+/// The value at `path` (`a/b/0`), if it is there and not null.
+pub fn dig(v: std.json.Value, path: str) -> Option<view std.json.Value> from { v } {
+    if path.is_empty() { return .Some(v) }
+    let cut = path.find("/") ?? path.len()
+    let head = autopsy.net.cut(path, 0, cut)
+    let next: Option<view std.json.Value> = if v.is_array() {
+        match number(head) { .Some(i) => v.at_view(i), .None => .None }
+    } else {
+        v.get_view(head)
+    }
+    let .Some(inner) = next else { return .None }
+    if inner.is_null() { return .None }
+    if cut >= path.len() { return .Some(inner) }
+    dig(inner, autopsy.net.cut(path, cut + 1, path.len()))
+}
+
+/// `s` as a whole number.
+pub fn number(s: str) -> Option<u64> {
+    let n: Option<u64> = try std.num.parse_u64(s)
+    n
+}
+
+/// What a value reads as: text as it is, numbers as digits, a list of texts joined with commas.
+pub fn say(v: std.json.Value) -> str {
+    if v.as_str() is .Some(s) { return s }
+    if v.as_u64() is .Some(n) { return "$n" }
+    if v.as_i64() is .Some(n) { return "$n" }
+    if v.as_f64() is .Some(n) { return "$n" }
+    if v.is_array() {
+        let out: str = ""
+        for i in 0..std.num.min(v.len(), 6) {
+            if v.at_view(i) is .Some(item) && item.as_str() is .Some(s) {
+                if !out.is_empty() { out.push(", ") }
+                out.push(s)
+            }
+        }
+        return out
+    }
+    ""
+}
+
+/// The text `spec` describes in `v`. See [[Donor]] for the small language it is written in.
+pub fn read(v: std.json.Value, spec: str) -> str {
+    if spec.is_empty() { return "" }
+    for one in spec.split(";") {
+        let got = if one.contains("{") { fill(v, one) } else { read_path(v, one) }
+        if !got.is_empty() { return got }
+    }
+    ""
+}
+
+priv fn read_path(v: std.json.Value, path: str) -> str {
+    match dig(v, path) { .Some(x) => say(x), .None => "" }
+}
+
+priv fn fill(v: std.json.Value, template: str) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    while at < template.len() {
+        let open = template.find_from("{", at) ?? template.len()
+        out.push(template[at..open])
+        if open >= template.len() { break }
+        let close = template.find_from("}", open) ?? { return "" }
+        let name = autopsy.net.cut(template, open + 1, close)
+        let bar = name.find("|") ?? name.len()
+        let got = read_path(v, autopsy.net.cut(name, 0, bar))
+        if got.is_empty() { return "" }
+        if bar < name.len() {
+            let n = std.num.parse_f64(got) ?? { return "" }
+            let secs = if name.ends_with("|msec") { (n / 1000.0).to_u64() } else { n.to_u64() }
+            got = clock_text(secs)
+        }
+        out.push(got)
+        at = close + 1
+    }
+    out
+}
+
+/// `75` is `1:15`, `3700` is `1:01:40`.
+pub fn clock_text(secs: u64) -> str {
+    let s = secs % 60
+    let m = secs / 60 % 60
+    let h = secs / 3600
+    let ss = if s < 10 { "0$s" } else { "$s" }
+    if h == 0 { return "$m:$ss" }
+    let mm = if m < 10 { "0$m" } else { "$m" }
+    "$h:$mm:$ss"
+}
+
+/// Dates as people read them: `2026-12-24T01:02:03Z` and Unix seconds both become `2026-12-24`.
+pub fn date_text(s: str) -> str {
+    let t = s.trim()
+    let bs: [u8] = t
+    if bs.len() >= 10 && bs[4] == '-' && bs[7] == '-' { return autopsy.net.cut(t, 0, t.floor_char_boundary(10)) }
+    if bs.len() >= 9 && bs.len() <= 10 {
+        if number(t) is .Some(secs) {
+            return std.time.format_date(std.time.civil_from_days((secs / 86_400).to_i64()))
+        }
+    }
+    clip(t, 40)
+}
+
+/// The hits a `Json` row describes.
+pub fn read_hits(root: std.json.Value, row: u64) -> Vec<Hit> {
+    let hits: Vec<Hit> = []
+    let .Some(list) = dig(root, DONORS[row].list) else { return hits }
+    for i in 0..std.num.min(list.len(), 60) {
+        let .Some(item) = list.at_view(i) else { continue }
+        let url = read(item, DONORS[row].link)
+        if url.starts_with("http://dx.doi.org/") || url.starts_with("http://www.deezer.com/") { url = url.replace("http://", "https://") }
+        if !is_web_url(url) { continue }
+        let title = autopsy.dom.strip(read(item, DONORS[row].title))
+        if title.is_empty() { title = host_of(url) }
+        hits.push(Hit {
+            url,
+            title: clip(title, 300),
+            text: clip(autopsy.dom.strip(clip(read(item, DONORS[row].text), 3000)), 500),
+            thumb: web_or_nothing(read(item, DONORS[row].thumb)),
+            image: web_or_nothing(read(item, DONORS[row].image)),
+            date: date_text(read(item, DONORS[row].date)),
+            note: clip(autopsy.dom.squeeze(read(item, DONORS[row].note)), 80),
+        })
+    }
+    hits
+}
+
+pub fn web_or_nothing(url: str) -> str {
+    let full: str = if url.starts_with("//") { "https:$url" } else { url.clone() }
+    if is_web_url(full) { full } else { "" }
+}
