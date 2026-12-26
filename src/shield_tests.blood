@@ -1,0 +1,40 @@
+namespace autopsy.shield
+
+priv const FILE: str = "autopsy-shield\t1\nX\t\"var ExtendedCss=1\"\nS\t\"function a(source, args) {}\"\nS\t\"function b(source, args) {}\"\nN\tquiet.example\nR\ts\t\t\t0\t[\"a\",\"x\"]\nR\tj\tm.one.example\t\twindow.y=1\nR\tc\tshop.*\t\\/news\\/\t\".ad { display: none }\"\nR\te\t\t\t\".b:contains(Ad) { display: none }\"\nR\ts\t\t\t1\t[\"b\"]\nD\t*\t2\nD\tone.example\t0,1\nD\ttwo.*\t3,4\n"
+
+priv fn book() -> Book { read(FILE.clone()) ?? Book { text: "" } }
+
+test "a site gets its own rules and its parent's" {
+    let b = book()
+    let s = script(b, "www.one.example")
+    assert s.starts_with("(()=>{if(location.hostname!==\"www.one.example\")return;")
+    assert s.contains("f[0]=function a(source, args) {};")
+    assert s.contains("run(0,[\"a\",\"x\"]);")
+    assert s.contains("window.y=1")
+    assert !s.contains("function b(")
+    assert !s.contains("ExtendedCss")
+}
+
+test "a rule can be switched off for a part of a site" {
+    let b = book()
+    assert !script(b, "m.one.example").contains("window.y=1")
+    assert !script(b, "shop.example").contains(".ad {")
+    assert script(b, "other.example").contains("if(/\\/news\\//.test(at))css.push(\".ad { display: none }\");")
+}
+
+test "name.* means every ending" {
+    let b = book()
+    for host in ["two.com", "www.two.co.uk", "two.example"] {
+        let s = script(b, host)
+        assert s.contains("run(1,[\"b\"]);")
+        assert s.contains("var ExtendedCss=1")
+    }
+    assert !script(b, "nottwo.com").contains("run(1")
+}
+
+test "a site can be left alone, and other files are refused" {
+    let b = book()
+    assert script(b, "quiet.example") == ""
+    assert script(b, "www.quiet.example") == ""
+    assert read("something else") is .None
+}

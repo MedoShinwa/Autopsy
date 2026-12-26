@@ -66,7 +66,7 @@ test "nothing a visitor types can break out of the page" {
         samples: [autopsy.Sample { engine: "yep", label: "Yep", route: "direct", clot: .Some(.Denied), detail: evil }],
     }
     for c in [autopsy.Category.General, autopsy.Category.Images] {
-        let page = autopsy.web.results(autopsy.Ask { category: c, ..ask.clone() }, f, autopsy.web.Prefs {})
+        let page = autopsy.web.results(autopsy.Ask { category: c, ..ask.clone() }, f, autopsy.web.Prefs {}, autopsy.Ai { maker: .Llama, llama_url: "http://10.0.0.2:8080" })
         assert !page.contains("<script>alert")
         // The one script on the page is ours.
         assert page.split("<script").len() == 2

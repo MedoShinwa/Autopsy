@@ -1,6 +1,7 @@
 .blood/
 .build/
 dist/
+ios/build/
 film/.film/
 *.exe
 *.dll

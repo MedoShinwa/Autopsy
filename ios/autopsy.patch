@@ -1,0 +1,3419 @@
+diff --git a/BrowserKit/Sources/Common/Utilities/AppInfo.swift b/BrowserKit/Sources/Common/Utilities/AppInfo.swift
+index 94d9c37..dc84f30 100644
+--- a/BrowserKit/Sources/Common/Utilities/AppInfo.swift
++++ b/BrowserKit/Sources/Common/Utilities/AppInfo.swift
+@@ -26,7 +26,17 @@ public enum AppInfo {
+         return bundleIdentifier
+     }
+ 
++    /// Autopsy: the version of the Firefox source this app is built on. Websites read it from the user agent, so the
++    /// app's own version number would make them take the browser for a very old one.
+     public static var appVersion: String {
++        if let baseVersion = applicationBundle.object(forInfoDictionaryKey: "MozAppVersion") as? String {
++            return baseVersion
++        }
++        return ownVersion
++    }
++
++    /// Autopsy: the version of this app.
++    public static var ownVersion: String {
+         guard let appVersion = applicationBundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String else {
+             fatalError("CFBundleShortVersionString not found in info.plist")
+         }
+@@ -40,6 +50,25 @@ public enum AppInfo {
+         return buildNumber
+     }
+ 
++    /// Autopsy: the folder shared by the app group. An app signed with a personal Apple ID has no app group,
++    /// so the data then lives in the app's own Application Support folder.
++    public static func containerURL(forGroup identifier: String, fileManager: FileManager = .default) -> URL? {
++        if let shared = fileManager.containerURL(forSecurityApplicationGroupIdentifier: identifier) {
++            return shared
++        }
++        return try? fileManager.url(for: .applicationSupportDirectory,
++                                    in: .userDomainMask,
++                                    appropriateFor: nil,
++                                    create: true)
++    }
++
++    /// Autopsy: the defaults shared by the app group, or the app's own defaults when there is no app group.
++    public static func userDefaults(forGroup identifier: String) -> UserDefaults {
++        let hasGroup = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: identifier) != nil
++        guard hasGroup, let shared = UserDefaults(suiteName: identifier) else { return .standard }
++        return shared
++    }
++
+     /// Return the base bundle identifier.
+     ///
+     /// This function is smart enough to find out if it is being called from an extension or the main application. In
+diff --git a/BrowserKit/Sources/Shared/AppName.swift b/BrowserKit/Sources/Shared/AppName.swift
+index 840dede..230e85a 100644
+--- a/BrowserKit/Sources/Shared/AppName.swift
++++ b/BrowserKit/Sources/Shared/AppName.swift
+@@ -5,7 +5,7 @@
+ import UIKit
+ 
+ public enum AppName: String, CustomStringConvertible {
+-    case shortName = "Firefox"
++    case shortName = "Autopsy"
+ 
+     public var description: String {
+         return self.rawValue
+diff --git a/BrowserKit/Sources/Shared/NSUserDefaultsPrefs.swift b/BrowserKit/Sources/Shared/NSUserDefaultsPrefs.swift
+index bfe1069..d07467a 100644
+--- a/BrowserKit/Sources/Shared/NSUserDefaultsPrefs.swift
++++ b/BrowserKit/Sources/Shared/NSUserDefaultsPrefs.swift
+@@ -20,7 +20,7 @@ open class NSUserDefaultsPrefs: Prefs, @unchecked Sendable {
+ 
+     public init(prefix: String) {
+         self.prefixWithDot = prefix + (prefix.hasSuffix(".") ? "" : ".")
+-        self.userDefaults = UserDefaults(suiteName: AppInfo.sharedContainerIdentifier)!
++        self.userDefaults = AppInfo.userDefaults(forGroup: AppInfo.sharedContainerIdentifier)
+     }
+ 
+     open func branch(_ branch: String) -> Prefs {
+diff --git a/BrowserKit/Sources/Shared/NetworkUtils.swift b/BrowserKit/Sources/Shared/NetworkUtils.swift
+index 0f00a3f..d0d3b02 100644
+--- a/BrowserKit/Sources/Shared/NetworkUtils.swift
++++ b/BrowserKit/Sources/Shared/NetworkUtils.swift
+@@ -18,7 +18,6 @@ public enum NetworkUtils {
+             "Accept": DefaultRequestConstants.accept
+         ]
+         configuration.timeoutIntervalForRequest = DefaultRequestConstants.timeout
+-        configuration.multipathServiceType = .handover
+         return URLSession(configuration: configuration)
+     }
+ 
+@@ -37,7 +36,6 @@ public func makeURLSession(
+     timeout: TimeInterval? = nil
+ ) -> URLSession {
+     configuration.httpAdditionalHeaders = ["User-Agent": userAgent]
+-    configuration.multipathServiceType = .handover
+     if let t = timeout {
+         configuration.timeoutIntervalForRequest = t
+     }
+diff --git a/BrowserKit/Sources/Shared/UserAgent.swift b/BrowserKit/Sources/Shared/UserAgent.swift
+index 9cfbf67..203a54e 100644
+--- a/BrowserKit/Sources/Shared/UserAgent.swift
++++ b/BrowserKit/Sources/Shared/UserAgent.swift
+@@ -14,7 +14,7 @@ public enum UserAgent {
+     public static let platform = "AppleWebKit/605.1.15"
+     public static let platformDetails = "(KHTML, like Gecko)"
+ 
+-    private static let defaults = UserDefaults(suiteName: AppInfo.sharedContainerIdentifier)!
++    private static let defaults = AppInfo.userDefaults(forGroup: AppInfo.sharedContainerIdentifier)
+ 
+     private static func clientUserAgent(prefix: String) -> String {
+         let versionStr: String
+diff --git a/BrowserKit/Sources/SiteImageView/FaviconURLProcessing/URLFetcher/HTMLDataRequest.swift b/BrowserKit/Sources/SiteImageView/FaviconURLProcessing/URLFetcher/HTMLDataRequest.swift
+index 64423c3..51babed 100644
+--- a/BrowserKit/Sources/SiteImageView/FaviconURLProcessing/URLFetcher/HTMLDataRequest.swift
++++ b/BrowserKit/Sources/SiteImageView/FaviconURLProcessing/URLFetcher/HTMLDataRequest.swift
+@@ -27,7 +27,6 @@ struct DefaultHTMLDataRequest: HTMLDataRequest {
+             "Accept": RequestConstants.accept
+         ]
+         configuration.timeoutIntervalForRequest = RequestConstants.timeout
+-        configuration.multipathServiceType = .handover
+ 
+         let urlSession = URLSession(configuration: configuration)
+ 
+diff --git a/BrowserKit/Sources/TabDataStore/TabFileManager.swift b/BrowserKit/Sources/TabDataStore/TabFileManager.swift
+index 38c4fe6..eaed966 100644
+--- a/BrowserKit/Sources/TabDataStore/TabFileManager.swift
++++ b/BrowserKit/Sources/TabDataStore/TabFileManager.swift
+@@ -75,7 +75,7 @@ public struct DefaultTabFileManager: TabFileManager {
+ 
+     public func tabSessionDataDirectory() -> URL? {
+         guard let containerID = BrowserKitInformation.shared.sharedContainerIdentifier else { return nil }
+-        var containerURL = fileManager.containerURL(forSecurityApplicationGroupIdentifier: containerID)
++        var containerURL = AppInfo.containerURL(forGroup: containerID, fileManager: fileManager)
+         containerURL = containerURL?.appendingPathComponent(PathInfo.rootDirectory)
+         return containerURL?.appendingPathComponent(PathInfo.tabSessionData)
+     }
+@@ -90,7 +90,7 @@ public struct DefaultTabFileManager: TabFileManager {
+             return nil
+         }
+         let pathInfo = isBackup ? PathInfo.backup : PathInfo.primary
+-        guard let containerURL = fileManager.containerURL(forSecurityApplicationGroupIdentifier: containerID) else {
++        guard let containerURL = AppInfo.containerURL(forGroup: containerID, fileManager: fileManager) else {
+             logger.log("Failed to get the window data container URL", level: .warning, category: .tabs)
+             return nil
+         }
+diff --git a/firefox-ios/Client.xcodeproj/project.pbxproj b/firefox-ios/Client.xcodeproj/project.pbxproj
+index 795ba0d..8c20a6c 100644
+--- a/firefox-ios/Client.xcodeproj/project.pbxproj
++++ b/firefox-ios/Client.xcodeproj/project.pbxproj
+@@ -13271,6 +13271,7 @@
+ 		5FE7F18C2E78224100B0AFEC /* PageScreens */ = {isa = PBXFileSystemSynchronizedRootGroup; explicitFileTypes = {}; explicitFolders = (); path = PageScreens; sourceTree = "<group>"; };
+ 		6B93009071BE4FE1A617F2BF /* TelemetryTests */ = {isa = PBXFileSystemSynchronizedRootGroup; explicitFileTypes = {}; explicitFolders = (); path = TelemetryTests; sourceTree = "<group>"; };
+ 		8CF609282EA8D46E00F069B6 /* ActionExtension */ = {isa = PBXFileSystemSynchronizedRootGroup; exceptions = (8CF609442EA8D61F00F069B6 /* PBXFileSystemSynchronizedBuildFileExceptionSet */, ); explicitFileTypes = {}; explicitFolders = (); path = ActionExtension; sourceTree = "<group>"; };
++		A0700000000000000000B001 /* Autopsy */ = {isa = PBXFileSystemSynchronizedRootGroup; explicitFileTypes = {}; explicitFolders = (); path = Autopsy; sourceTree = "<group>"; };
+ 		BCBE04E22E3A52D4004B6039 /* Summarize */ = {isa = PBXFileSystemSynchronizedRootGroup; explicitFileTypes = {}; explicitFolders = (); path = Summarize; sourceTree = "<group>"; };
+ 		BD7A00000000000000000001 /* BrowserDataTransfer */ = {isa = PBXFileSystemSynchronizedRootGroup; explicitFileTypes = {}; explicitFolders = (); path = BrowserDataTransfer; sourceTree = "<group>"; };
+ 		BD7A00000000000000000002 /* BrowserDataTransfer */ = {isa = PBXFileSystemSynchronizedRootGroup; explicitFileTypes = {}; explicitFolders = (); path = BrowserDataTransfer; sourceTree = "<group>"; };
+@@ -18828,6 +18829,7 @@
+ 		F84B21C01A090F8100AAB793 /* Client */ = {
+ 			isa = PBXGroup;
+ 			children = (
++				A0700000000000000000B001 /* Autopsy */,
+ 				6114442B306F51CB000A7343 /* VPN */,
+ 				F84B21E41A0910F600AAB793 /* Application */,
+ 				F84B21EB1A0910F600AAB793 /* Assets */,
+@@ -19631,7 +19633,6 @@
+ 				F84B21BA1A090F8100AAB793 /* Sources */,
+ 				F84B21BC1A090F8100AAB793 /* Resources */,
+ 				28CE83DE1A1D1E7C00576538 /* Frameworks */,
+-				F84B22531A0920C600AAB793 /* Embed App Extensions */,
+ 				E6639F191BF11E3A002D0853 /* Conditionally Add Optional Resources */,
+ 				E6B09CD31C74EEDB00C63FA1 /* Copy Frameworks */,
+ 				4368F81027955AE80013419B /* ShellScript */,
+@@ -19641,16 +19642,11 @@
+ 			buildRules = (
+ 			);
+ 			dependencies = (
+-				435A2FF7278F51CD00C94282 /* PBXTargetDependency */,
+ 				C82043712523DBEB00740B71 /* PBXTargetDependency */,
+ 				288A2D9C1AB8B3260023ABC3 /* PBXTargetDependency */,
+-				397848E11ED86605004C0C0B /* PBXTargetDependency */,
+-				F84B22521A0920C600AAB793 /* PBXTargetDependency */,
+-				047F9B3124E1FE1F00CD7DF7 /* PBXTargetDependency */,
+-				E17EFC332CD16F5B00169A1F /* PBXTargetDependency */,
+-				8CF609312EA8D46F00F069B6 /* PBXTargetDependency */,
+ 			);
+ 			fileSystemSynchronizedGroups = (
++				A0700000000000000000B001 /* Autopsy */,
+ 				034784BA2E2690F600D04A84 /* TermsOfUse */,
+ 				BCBE04E22E3A52D4004B6039 /* Summarize */,
+ 				BD7A00000000000000000001 /* BrowserDataTransfer */,
+@@ -20296,8 +20292,6 @@
+ 				E1AF27442A17BCF700CE5991 /* engagementNotificationWithoutConditions.json in Resources */,
+ 				E69922171B94E3EF007C480D /* Licenses.html in Resources */,
+ 				8A1F6C2F2BC5A62400DA6F86 /* PrivacyInfo.xcprivacy in Resources */,
+-				ED73684C2E4E61CD00DAF88E /* AppIcon_Developer.icon in Resources */,
+-				ED73684D2E4E61CD00DAF88E /* AppIcon_Beta.icon in Resources */,
+ 				5FACA10C2D099A9E00B289BC /* AccessibilityTestPlan.xctestplan in Resources */,
+ 				D0FCF8061FE4772D004A7995 /* AllFramesAtDocumentEnd.js in Resources */,
+ 				BCFB141D2E1FFEC00005D46B /* feltPrivacySimplifiedUIOff.json in Resources */,
+@@ -20328,7 +20322,6 @@
+ 				8CC033FA2BA476840033449E /* FormAutofillHelper.js in Resources */,
+ 				D0E17FB6201F847600F1FCB5 /* FxASignIn.js in Resources */,
+ 				0BF7FE422E09620900FD016A /* swipingTabsOn.json in Resources */,
+-				ED287B752E4D4C0500527204 /* AppIcon.icon in Resources */,
+ 				8A2B1A5E28216C4D0061216B /* Common.xcconfig in Resources */,
+ 				1D91C1862CF11EA500B24960 /* disconnect-block-social.json in Resources */,
+ 				39A35AED1C0662A3006B9E87 /* SpotlightHelper.js in Resources */,
+@@ -20474,7 +20467,7 @@
+ 			);
+ 			runOnlyForDeploymentPostprocessing = 0;
+ 			shellPath = /bin/sh;
+-			shellScript = "movedFrameworks=()\n        cd \"${CODESIGNING_FOLDER_PATH}/Frameworks/\"\n        for framework in *; do\n            if [ -d \"$framework\" ]; then\n                if [ -d \"${framework}/Frameworks\" ]; then\n                    echo \"Moving nested frameworks from ${framework}/Frameworks/ to ${PRODUCT_NAME}.app/Frameworks/\"\n        \n                    cd \"${framework}/Frameworks/\"\n                    for nestedFramework in *; do\n                        echo \"- nested: ${nestedFramework}\"\n                        movedFrameworks+=(\"${nestedFramework}\")\n                    done\n                    cd ..\n                    cd ..\n        \n                    cp -R \"${framework}/Frameworks/\" .\n                    rm -rf \"${framework}/Frameworks\"\n                fi\n            fi\n        done\n        \n        if [ \"${CONFIGURATION}\" == \"Debug\" ] & [ \"${PLATFORM_NAME}\" != \"iphonesimulator\" ] ; then\n            for movedFramework in \"${movedFrameworks[@]}\"\n            do\n                codesign --force --deep --sign \"${EXPANDED_CODE_SIGN_IDENTITY}\" --preserve-metadata=identifier,entitlements --timestamp=none \"${movedFramework}\"\n            done\n        else\n            echo \"Info: CODESIGNING is only needed for Debug on device (will be re-signed anyway when archiving) \"\n        fi\n";
++			shellScript = "movedFrameworks=()\n        cd \"${CODESIGNING_FOLDER_PATH}/Frameworks/\"\n        for framework in *; do\n            if [ -d \"$framework\" ]; then\n                if [ -d \"${framework}/Frameworks\" ]; then\n                    echo \"Moving nested frameworks from ${framework}/Frameworks/ to ${PRODUCT_NAME}.app/Frameworks/\"\n        \n                    cd \"${framework}/Frameworks/\"\n                    for nestedFramework in *; do\n                        echo \"- nested: ${nestedFramework}\"\n                        movedFrameworks+=(\"${nestedFramework}\")\n                    done\n                    cd ..\n                    cd ..\n        \n                    cp -R \"${framework}/Frameworks/\" .\n                    rm -rf \"${framework}/Frameworks\"\n                fi\n            fi\n        done\n        \n        if [ \"${CONFIGURATION}\" == \"Debug\" ] && [ \"${PLATFORM_NAME}\" != \"iphonesimulator\" ] && [ \"${CODE_SIGNING_ALLOWED}\" != \"NO\" ] ; then\n            for movedFramework in \"${movedFrameworks[@]}\"\n            do\n                codesign --force --deep --sign \"${EXPANDED_CODE_SIGN_IDENTITY}\" --preserve-metadata=identifier,entitlements --timestamp=none \"${movedFramework}\"\n            done\n        else\n            echo \"Info: CODESIGNING is only needed for Debug on device (will be re-signed anyway when archiving) \"\n        fi\n";
+ 		};
+ 		45CC573928AD89CB006D55AA /* Glean SDK Generator Script */ = {
+ 			isa = PBXShellScriptBuildPhase;
+@@ -32447,6 +32440,7 @@
+ 				OTHER_LDFLAGS = (
+ 					"-ObjC",
+ 					"-ld_classic",
++					"$(SRCROOT)/AutopsyServer/$(PLATFORM_NAME)/libautopsy.a",
+ 				);
+ 				PRODUCT_BUNDLE_IDENTIFIER = "$(MOZ_BUNDLE_ID)";
+ 				PRODUCT_MODULE_NAME = Client;
+@@ -33702,13 +33696,12 @@
+ 		E448FC9E1AEE7A6000869B6C /* Firefox */ = {
+ 			isa = XCBuildConfiguration;
+ 			buildSettings = {
+-				ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES = "AppIcon_Alt_Color_Blue AppIcon_Alt_Color_Cyan AppIcon_Alt_Color_Green AppIcon_Alt_Color_Orange AppIcon_Alt_Color_Pink AppIcon_Alt_Color_Purple AppIcon_Alt_Color_Red AppIcon_Alt_Color_Yellow AppIcon_Alt_Gradient_BlueHour AppIcon_Alt_Gradient_GoldenHour AppIcon_Alt_Gradient_Twilight AppIcon_Alt_Gradient_Sunset AppIcon_Alt_Gradient_Sunrise AppIcon_Alt_Gradient_NorthernLights AppIcon_Alt_Gradient_Midnight AppIcon_Alt_Gradient_Midday AppIcon_Alt_DarkPurple AppIcon_Alt_Fun_Cool AppIcon_Alt_Fun_Cuddling AppIcon_Alt_Fun_Flaming AppIcon_Alt_Fun_Minimal AppIcon_Alt_Fun_Momo AppIcon_Alt_Fun_Pixelated AppIcon_Alt_Fun_Pride AppIcon_Alt_Fun_Retro2004 AppIcon_Alt_Fun_Retro2017";
+ 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+-				ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = YES;
++				ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = NO;
+ 				ASSETCATALOG_OTHER_FLAGS = "--enable-icon-stack-fallback-generation=disabled";
+ 				CODE_SIGN_IDENTITY = "iPhone Distribution";
+ 				CODE_SIGN_STYLE = Manual;
+-				DEVELOPMENT_TEAM = 43AQ936H96;
++				DEVELOPMENT_TEAM = "";
+ 				EXCLUDED_SOURCE_FILE_NAMES = "Client/Nimbus/TestData/*";
+ 				GCC_TREAT_WARNINGS_AS_ERRORS = NO;
+ 				INFOPLIST_FILE = Client/Info.plist;
+@@ -33721,11 +33714,12 @@
+ 				OTHER_LDFLAGS = (
+ 					"-ObjC",
+ 					"-ld_classic",
++					"$(SRCROOT)/AutopsyServer/$(PLATFORM_NAME)/libautopsy.a",
+ 				);
+ 				PRODUCT_BUNDLE_IDENTIFIER = "$(MOZ_BUNDLE_ID)";
+ 				PRODUCT_MODULE_NAME = Client;
+ 				PRODUCT_NAME = Client;
+-				PROVISIONING_PROFILE_SPECIFIER = "bitrise org.mozilla.ios.Firefox";
++				PROVISIONING_PROFILE_SPECIFIER = "";
+ 				SKIP_INSTALL = NO;
+ 				SWIFT_OBJC_BRIDGING_HEADER = "$(PROJECT_DIR)/Client/Client-Bridging-Header.h";
+ 				SWIFT_STRICT_CONCURRENCY = minimal;
+@@ -34042,6 +34036,7 @@
+ 				OTHER_LDFLAGS = (
+ 					"-ObjC",
+ 					"-ld_classic",
++					"$(SRCROOT)/AutopsyServer/$(PLATFORM_NAME)/libautopsy.a",
+ 				);
+ 				PRODUCT_BUNDLE_IDENTIFIER = org.mozilla.ios.FennecEnterprise;
+ 				PRODUCT_MODULE_NAME = Client;
+@@ -34354,6 +34349,7 @@
+ 				OTHER_LDFLAGS = (
+ 					"-ObjC",
+ 					"-ld_classic",
++					"$(SRCROOT)/AutopsyServer/$(PLATFORM_NAME)/libautopsy.a",
+ 				);
+ 				PRODUCT_BUNDLE_IDENTIFIER = "$(MOZ_BUNDLE_ID)";
+ 				PRODUCT_MODULE_NAME = Client;
+diff --git a/firefox-ios/Client/Application/AppDelegate.swift b/firefox-ios/Client/Application/AppDelegate.swift
+index 870064c..6296824 100644
+--- a/firefox-ios/Client/Application/AppDelegate.swift
++++ b/firefox-ios/Client/Application/AppDelegate.swift
+@@ -72,6 +72,7 @@ class AppDelegate: UIResponder,
+         urlBarModel: MenuHelperURLBarModel(pasteAndGoTitle: .MenuHelperPasteAndGo)
+     )
+     private lazy var metricKitWrapper = MetricKitWrapper()
++    private lazy var autopsyKeeper = AutopsyKeeper()
+     private let wallpaperMetadataQueue = DispatchQueue(label: "com.moz.wallpaperVerification.queue")
+ 
+     func application(
+@@ -105,6 +106,10 @@ class AppDelegate: UIResponder,
+         // Then setup dependency container as it's needed for everything else
+         DependencyHelper().bootstrapDependencies()
+ 
++        // The search server is the default search engine, so it starts before any page can ask for it.
++        AutopsySearch.applyDefaults(to: profile.prefs)
++        autopsyKeeper.appIsLaunching()
++
+         appLaunchUtil = AppLaunchUtil(profile: profile)
+         appLaunchUtil?.setUpPreLaunchDependencies()
+ 
+@@ -200,6 +205,7 @@ class AppDelegate: UIResponder,
+ 
+         shutdownWebServer?.cancel()
+         shutdownWebServer = nil
++        autopsyKeeper.appDidBecomeActive()
+ 
+         profile.reopen()
+ 
+@@ -259,6 +265,7 @@ class AppDelegate: UIResponder,
+ 
+         profile.syncManager?.applicationDidEnterBackground()
+         dispatchVPNAction(.appDidEnterBackground)
++        autopsyKeeper.appDidEnterBackground(application)
+ 
+         let singleShotTimer = DispatchSource.makeTimerSource(queue: DispatchQueue.main)
+         // 2 seconds is ample for a localhost request to be completed by GCDWebServer.
+diff --git a/firefox-ios/Client/Application/AppLaunchUtil.swift b/firefox-ios/Client/Application/AppLaunchUtil.swift
+index 52a3bef..d644c30 100644
+--- a/firefox-ios/Client/Application/AppLaunchUtil.swift
++++ b/firefox-ios/Client/Application/AppLaunchUtil.swift
+@@ -163,6 +163,9 @@ final class AppLaunchUtil: FeatureFlaggable, Sendable {
+             // Profile setup
+             profile.prefs.setString(AppInfo.appVersion, forKey: PrefsKeys.AppVersion.Latest)
+             UserDefaults.standard.set(Date.now(), forKey: PrefsKeys.Session.FirstAppUse)
++
++            // Autopsy: Mozilla's introduction and terms of use are about Firefox, so they are not shown.
++            introScreenManager.didSeeIntroScreen()
+         } else if profile.prefs.boolForKey(PrefsKeys.KeySecondRun) == nil {
+             profile.prefs.setBool(true, forKey: PrefsKeys.KeySecondRun)
+         }
+diff --git a/firefox-ios/Client/Application/RemoteSettings/Application Services/ASSearchEngineProvider.swift b/firefox-ios/Client/Application/RemoteSettings/Application Services/ASSearchEngineProvider.swift
+index 4d3d63c..298022e 100644
+--- a/firefox-ios/Client/Application/RemoteSettings/Application Services/ASSearchEngineProvider.swift	
++++ b/firefox-ios/Client/Application/RemoteSettings/Application Services/ASSearchEngineProvider.swift	
+@@ -64,7 +64,8 @@ final class ASSearchEngineProvider: SearchEngineProvider, Sendable {
+         // swiftlint:disable closure_body_length
+         getUnorderedBundledEnginesFor(locale: locale,
+                                       completion: { engineResults in
+-            let unorderedEngines = customEngines + engineResults
++            // Autopsy comes first, which makes it the default engine as long as the user hasn't chosen another one.
++            let unorderedEngines = [AutopsySearch.engine()] + customEngines + engineResults
+             let finalEngineOrderingPrefs = prefsMigrator.migratePrefsIfNeeded(engineOrderingPrefs,
+                                                                               to: prefsVersion,
+                                                                               availableEngines: unorderedEngines)
+diff --git a/firefox-ios/Client/Client-Bridging-Header.h b/firefox-ios/Client/Client-Bridging-Header.h
+index 87afa12..5fcc34c 100644
+--- a/firefox-ios/Client/Client-Bridging-Header.h
++++ b/firefox-ios/Client/Client-Bridging-Header.h
+@@ -11,5 +11,6 @@
+ #import "Account-Bridging-Header.h"
+ #import "Shared-Bridging-Header.h"
+ #import "Storage-Bridging-Header.h"
++#import "AutopsyServer/autopsy_phone.h"
+ 
+ #endif
+diff --git a/firefox-ios/Client/Configuration/Common.xcconfig b/firefox-ios/Client/Configuration/Common.xcconfig
+index 80718d8..49caea7 100644
+--- a/firefox-ios/Client/Configuration/Common.xcconfig
++++ b/firefox-ios/Client/Configuration/Common.xcconfig
+@@ -2,6 +2,8 @@
+ // License, v. 2.0. If a copy of the MPL was not distributed with this
+ // file, You can obtain one at http://mozilla.org/MPL/2.0/.
+ 
++// The version of this app. APP_VERSION in version.xcconfig is the version of the Firefox source.
++AUTOPSY_VERSION = 1.1.0
+ ALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES = NO
+ ALWAYS_SEARCH_USER_PATHS = NO
+ ALWAYS_USE_SEPARATE_HEADERMAPS = NO
+diff --git a/firefox-ios/Client/Configuration/Firefox.xcconfig b/firefox-ios/Client/Configuration/Firefox.xcconfig
+index f8dc89f..00bac59 100644
+--- a/firefox-ios/Client/Configuration/Firefox.xcconfig
++++ b/firefox-ios/Client/Configuration/Firefox.xcconfig
+@@ -6,9 +6,10 @@
+ #include "Release.xcconfig"
+ #include "version.xcconfig"
+ 
+-MOZ_BUNDLE_DISPLAY_NAME = Firefox
+-MOZ_BUNDLE_ID = org.mozilla.ios.Firefox
++MOZ_BUNDLE_DISPLAY_NAME = Autopsy
++MOZ_BUNDLE_ID = org.autopsy.browser
+ CODE_SIGN_ENTITLEMENTS = Client/Entitlements/FirefoxApplication.entitlements
+ CHANNEL = release
+ OTHER_SWIFT_FLAGS = $(OTHER_SWIFT_FLAGS_common) -DMOZ_CHANNEL_$(CHANNEL)
+-MOZ_INTERNAL_URL_SCHEME = firefox-internal
++MOZ_INTERNAL_URL_SCHEME = autopsy-internal
++MOZ_PUBLIC_URL_SCHEME = autopsy
+diff --git a/firefox-ios/Client/Coordinators/EnhancedTrackingProtectionCoordinator.swift b/firefox-ios/Client/Coordinators/EnhancedTrackingProtectionCoordinator.swift
+index 964b284..8a88c2d 100644
+--- a/firefox-ios/Client/Coordinators/EnhancedTrackingProtectionCoordinator.swift
++++ b/firefox-ios/Client/Coordinators/EnhancedTrackingProtectionCoordinator.swift
+@@ -38,7 +38,7 @@ class EnhancedTrackingProtectionCoordinator: BaseCoordinator,
+         super.init(router: router)
+ 
+         let etpViewModel = TrackingProtectionModel(
+-            userDefaults: UserDefaults(suiteName: AppInfo.sharedContainerIdentifier),
++            userDefaults: AppInfo.userDefaults(forGroup: AppInfo.sharedContainerIdentifier),
+             url: url,
+             globalETPIsEnabled: FirefoxTabContentBlocker.isTrackingProtectionEnabled(prefs: profile.prefs),
+             contentBlockerStats: contentBlockerStats,
+diff --git a/firefox-ios/Client/Entitlements/FirefoxApplication.entitlements b/firefox-ios/Client/Entitlements/FirefoxApplication.entitlements
+index 5364235..0c67376 100644
+--- a/firefox-ios/Client/Entitlements/FirefoxApplication.entitlements
++++ b/firefox-ios/Client/Entitlements/FirefoxApplication.entitlements
+@@ -1,30 +1,5 @@
+ <?xml version="1.0" encoding="UTF-8"?>
+ <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+ <plist version="1.0">
+-<dict>
+-	<key>com.apple.developer.browser.app-installation</key>
+-	<true/>
+-	<key>aps-environment</key>
+-	<string>production</string>
+-	<key>com.apple.developer.applesignin</key>
+-	<array>
+-		<string>Default</string>
+-	</array>
+-	<key>com.apple.developer.associated-domains</key>
+-	<array/>
+-	<key>com.apple.developer.authentication-services.autofill-credential-provider</key>
+-	<true/>
+-	<key>com.apple.developer.networking.multipath</key>
+-	<true/>
+-	<key>com.apple.developer.web-browser</key>
+-	<true/>
+-	<key>com.apple.security.application-groups</key>
+-	<array>
+-		<string>group.org.mozilla.ios.Firefox</string>
+-	</array>
+-	<key>keychain-access-groups</key>
+-	<array>
+-		<string>$(AppIdentifierPrefix)org.mozilla.ios.Firefox</string>
+-	</array>
+-</dict>
++<dict/>
+ </plist>
+diff --git a/firefox-ios/Client/Experiments/Experiments.swift b/firefox-ios/Client/Experiments/Experiments.swift
+index fbfff8f..117fc92 100644
+--- a/firefox-ios/Client/Experiments/Experiments.swift
++++ b/firefox-ios/Client/Experiments/Experiments.swift
+@@ -117,9 +117,7 @@ enum Experiments {
+             let dir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+             profilePath = dir.path
+         } else {
+-            profilePath = FileManager.default.containerURL(
+-                forSecurityApplicationGroupIdentifier: AppInfo.sharedContainerIdentifier
+-            )?
++            profilePath = AppInfo.containerURL(forGroup: AppInfo.sharedContainerIdentifier)?
+                 .appendingPathComponent("profile.profile")
+                 .path
+         }
+@@ -320,15 +318,15 @@ enum Experiments {
+     ///     - firstRun: a flag indicating that this is the first time that the app has been run.
+     static func initialize() {
+         // Getting the singleton first time initializes it.
+-        let nimbus = Experiments.shared
++        _ = Experiments.shared
+ 
+         DefaultLogger.shared.log("Nimbus singleton initialized successfully",
+                                  level: .info,
+                                  category: .experiments)
+ 
+-        // This does its work on another thread, downloading the experiment recipes
+-        // for the next run. It should be the last thing we do before returning.
+-        nimbus.fetchExperiments()
++        // Autopsy: this app isn't Mozilla's, so it downloads no experiments and takes part in none.
++        shared.experimentParticipation = false
++        shared.rolloutParticipation = false
+     }
+ 
+     /// Maps each feature ID to the branch slug the user is enrolled in. Features the user is not enrolled in are
+diff --git a/firefox-ios/Client/Extensions/URLSessionConfiguration+Extension.swift b/firefox-ios/Client/Extensions/URLSessionConfiguration+Extension.swift
+index a874ff0..fbdfaa1 100644
+--- a/firefox-ios/Client/Extensions/URLSessionConfiguration+Extension.swift
++++ b/firefox-ios/Client/Extensions/URLSessionConfiguration+Extension.swift
+@@ -5,15 +5,13 @@
+ import Foundation
+ 
+ extension URLSessionConfiguration {
++    // Autopsy: plain connections. Multipath needs an entitlement that a sideloaded app doesn't have, and without it
++    // the connections fail.
+     static var defaultMPTCP: URLSessionConfiguration {
+-        let conf = self.default
+-        conf.multipathServiceType = .handover
+-        return conf
++        return self.default
+     }
+ 
+     static var ephemeralMPTCP: URLSessionConfiguration {
+-        let conf = self.ephemeral
+-        conf.multipathServiceType = .handover
+-        return conf
++        return self.ephemeral
+     }
+ }
+diff --git a/firefox-ios/Client/Frontend/Browser/MainMenu/Redux/MainMenuMiddleware.swift b/firefox-ios/Client/Frontend/Browser/MainMenu/Redux/MainMenuMiddleware.swift
+index 4a88213..7cf8c27 100644
+--- a/firefox-ios/Client/Frontend/Browser/MainMenu/Redux/MainMenuMiddleware.swift
++++ b/firefox-ios/Client/Frontend/Browser/MainMenu/Redux/MainMenuMiddleware.swift
+@@ -137,7 +137,8 @@ final class MainMenuMiddleware {
+             MainMenuAction(
+                 windowUUID: action.windowUUID,
+                 actionType: MainMenuMiddlewareActionType.updateBannerVisibility,
+-                isBrowserDefault: DefaultBrowserUtility().isDefaultBrowser
++                // Autopsy: hides the "set as default browser" banner, see AppSettingsTableViewController
++                isBrowserDefault: true
+             )
+         )
+     }
+diff --git a/firefox-ios/Client/Frontend/Browser/Toolbars/AddressToolbarContainerLens.swift b/firefox-ios/Client/Frontend/Browser/Toolbars/AddressToolbarContainerLens.swift
+index 8b13c4a..31cb74b 100644
+--- a/firefox-ios/Client/Frontend/Browser/Toolbars/AddressToolbarContainerLens.swift
++++ b/firefox-ios/Client/Frontend/Browser/Toolbars/AddressToolbarContainerLens.swift
+@@ -117,7 +117,7 @@ struct AddressToolbarContainerLens: StateLens {
+             isNovaDesignEnabled: toolbarState.navigationToolbar.isNovaDesignEnabled)
+ 
+         let lockIconState = LockIconState(
+-            hasOnlySecureContent: addressToolbar.hasOnlySecureContent,
++            hasOnlySecureContent: AutopsySearch.isOwnPage(addressToolbar.url) ? true : addressToolbar.hasOnlySecureContent,
+             isWebsiteMode: addressToolbar.isWebsiteMode && addressToolbar.readerModeState != .active)
+ 
+         // The microsurvey lives in another component state, which is why the border is computed here
+diff --git a/firefox-ios/Client/Frontend/Browser/Toolbars/Models/AddressToolbarContainerModel.swift b/firefox-ios/Client/Frontend/Browser/Toolbars/Models/AddressToolbarContainerModel.swift
+index 064225b..f4341e2 100644
+--- a/firefox-ios/Client/Frontend/Browser/Toolbars/Models/AddressToolbarContainerModel.swift
++++ b/firefox-ios/Client/Frontend/Browser/Toolbars/Models/AddressToolbarContainerModel.swift
+@@ -156,7 +156,7 @@ final class AddressToolbarContainerModel: Equatable {
+         var lockIconImageName: String?
+         var lockIconNeedsTheming = true
+ 
+-        let hasSecureContent = tab?.webView?.hasOnlySecureContent == true
++        let hasSecureContent = tab?.webView?.hasOnlySecureContent == true || AutopsySearch.isOwnPage(url)
+         let isWebsiteMode = tab?.url?.isReaderModeURL == false
+ 
+         if isWebsiteMode {
+diff --git a/firefox-ios/Client/Frontend/Browser/TopTabDisplayManager.swift b/firefox-ios/Client/Frontend/Browser/TopTabDisplayManager.swift
+index 5da276a..3e5f562 100644
+--- a/firefox-ios/Client/Frontend/Browser/TopTabDisplayManager.swift
++++ b/firefox-ios/Client/Frontend/Browser/TopTabDisplayManager.swift
+@@ -51,7 +51,7 @@ protocol TabDisplayerDelegate: AnyObject {
+ 
+ // Regular tab order persistence for TabDisplayManager
+ struct TabDisplayOrder: Codable {
+-    static let defaults = UserDefaults(suiteName: AppInfo.sharedContainerIdentifier)!
++    static let defaults = AppInfo.userDefaults(forGroup: AppInfo.sharedContainerIdentifier)
+     var regularTabUUID: [TabUUID] = []
+ }
+ 
+diff --git a/firefox-ios/Client/Frontend/Settings/Main/About/VersionSetting.swift b/firefox-ios/Client/Frontend/Settings/Main/About/VersionSetting.swift
+index 09ef859..717f9b4 100644
+--- a/firefox-ios/Client/Frontend/Settings/Main/About/VersionSetting.swift
++++ b/firefox-ios/Client/Frontend/Settings/Main/About/VersionSetting.swift
+@@ -10,7 +10,7 @@ import Shared
+ class VersionSetting: Setting {
+     private weak var settingsDelegate: AppSettingsDebugDelegate?
+ 
+-    private var versionString = "\(AppName.shortName) \(AppInfo.appVersion) (\(AppInfo.buildNumber))"
++    private var versionString = "\(AppName.shortName) \(AppInfo.ownVersion) (made from Firefox for iOS \(AppInfo.appVersion))"
+ 
+     override var accessibilityIdentifier: String? {
+         return AccessibilityIdentifiers.Settings.Version.title
+diff --git a/firefox-ios/Client/Frontend/Settings/Main/AppSettingsTableViewController.swift b/firefox-ios/Client/Frontend/Settings/Main/AppSettingsTableViewController.swift
+index b093a73..62a3d8c 100644
+--- a/firefox-ios/Client/Frontend/Settings/Main/AppSettingsTableViewController.swift
++++ b/firefox-ios/Client/Frontend/Settings/Main/AppSettingsTableViewController.swift
+@@ -330,11 +330,11 @@ class AppSettingsTableViewController: SettingsTableViewController,
+     override func generateSettings() -> [SettingSection] {
+         setupDataSettings()
+         var settings = [SettingSection]()
+-        settings += getDefaultBrowserSetting()
++        // Autopsy: no "set as default browser", which iOS offers only to apps with Apple's permission, and none of
++        // Mozilla's support pages, studies and data collection.
+         settings += getAccountSetting()
+         settings += getGeneralSettings()
+         settings += getPrivacySettings()
+-        settings += getSupportSettings()
+         settings += getAboutSettings()
+ 
+         return settings
+@@ -372,6 +372,7 @@ class AppSettingsTableViewController: SettingsTableViewController,
+ 
+     private func getGeneralSettings() -> [SettingSection] {
+         var generalSettings: [Setting] = [
++            AutopsySetting(settings: self, settingsDelegate: parentCoordinator),
+             BrowsingSetting(settings: self, settingsDelegate: parentCoordinator),
+             SearchSetting(
+                 settingsDelegate: parentCoordinator,
+@@ -390,16 +391,6 @@ class AppSettingsTableViewController: SettingsTableViewController,
+             )
+         }
+ 
+-        // For users whose devices support alternate app icons, add the App Icon setting
+-        if UIApplication.shared.supportsAlternateIcons {
+-            generalSettings.append(
+-                AppIconSetting(
+-                    theme: currentTheme(),
+-                    settingsDelegate: parentCoordinator
+-                )
+-            )
+-        }
+-
+         if summarizerNimbusUtils.isSummarizeFeatureEnabled {
+             generalSettings.append(SummarizeSetting(settings: self, settingsDelegate: parentCoordinator))
+         }
+@@ -455,15 +446,6 @@ class AppSettingsTableViewController: SettingsTableViewController,
+ 
+         privacySettings.append(ContentBlockerSetting(settings: self, settingsDelegate: parentCoordinator))
+ 
+-        if let profile {
+-            privacySettings.append(NotificationsSetting(theme: currentTheme(),
+-                                                        profile: profile,
+-                                                        settingsDelegate: parentCoordinator))
+-        }
+-
+-        privacySettings.append(PrivacyPolicySetting(theme: currentTheme(),
+-                                                    settingsDelegate: parentCoordinator))
+-
+         return [SettingSection(title: NSAttributedString(string: .AppSettingsPrivacyTitle),
+                                children: privacySettings)]
+     }
+@@ -518,10 +500,8 @@ class AppSettingsTableViewController: SettingsTableViewController,
+             aboutSettings.append(DebugMenuSetting(settingsDelegate: parentCoordinator))
+         }
+         aboutSettings += [
+-            AppStoreReviewSetting(settingsDelegate: parentCoordinator),
+             VersionSetting(settingsDelegate: self),
+-            LicenseAndAcknowledgementsSetting(settingsDelegate: parentCoordinator),
+-            YourRightsSetting(settingsDelegate: parentCoordinator)
++            LicenseAndAcknowledgementsSetting(settingsDelegate: parentCoordinator)
+         ]
+ 
+         return [SettingSection(title: NSAttributedString(string: .AppSettingsAbout),
+diff --git a/firefox-ios/Client/Info.plist b/firefox-ios/Client/Info.plist
+index 97774da..1aa961f 100644
+--- a/firefox-ios/Client/Info.plist
++++ b/firefox-ios/Client/Info.plist
+@@ -2,47 +2,12 @@
+ <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+ <plist version="1.0">
+ <dict>
+-	<key>AttributionCopyEndpoint</key>
+-	<string>https://adjust-skadnetwork.com</string>
+-	<key>NSAdvertisingAttributionReportEndpoint</key>
+-	<string>https://adjust-skadnetwork.com</string>
+ 	<key>LiteLLMAPIKey</key>
+ 	<string>$(LITE_LLM_API_KEY)</string>
+ 	<key>LiteLLMAPIEndpoint</key>
+ 	<string>$(LITE_LLM_API_ENDPOINT)</string>
+ 	<key>LiteLLMAPIModel</key>
+ 	<string>$(LITE_LLM_API_MODEL)</string>
+-	<key>SKAdNetworkItems</key>
+-	<array>
+-		<dict>
+-			<key>SKAdNetworkIdentifier</key>
+-			<string>5v9n6f5x93.skadnetwork</string>
+-		</dict>
+-		<dict>
+-			<key>SKAdNetworkIdentifier</key>
+-			<string>su67r6k2v3.skadnetwork</string>
+-		</dict>
+-		<dict>
+-			<key>SKAdNetworkIdentifier</key>
+-			<string>4fzdc2evr5.skadnetwork</string>
+-		</dict>
+-		<dict>
+-			<key>SKAdNetworkIdentifier</key>
+-			<string>v9wttpbfk9.skadnetwork</string>
+-		</dict>
+-		<dict>
+-			<key>SKAdNetworkIdentifier</key>
+-			<string>n38lu8286q.skadnetwork</string>
+-		</dict>
+-		<dict>
+-			<key>SKAdNetworkIdentifier</key>
+-			<string>cstr6suwn9.skadnetwork</string>
+-		</dict>
+-		<dict>
+-			<key>SKAdNetworkIdentifier</key>
+-			<string>9yg77x724h.skadnetwork</string>
+-		</dict>
+-	</array>
+ 	<key>AppIdentifierPrefix</key>
+ 	<string>$(APP_IDENTIFIER_PREFIX)</string>
+ 	<key>BGTaskSchedulerPermittedIdentifiers</key>
+@@ -67,14 +32,14 @@
+ 	<key>CFBundlePackageType</key>
+ 	<string>APPL</string>
+ 	<key>CFBundleShortVersionString</key>
+-	<string>$(APP_VERSION)</string>
++	<string>$(AUTOPSY_VERSION)</string>
+ 	<key>CFBundleSignature</key>
+ 	<string>????</string>
+ 	<key>CFBundleURLTypes</key>
+ 	<array>
+ 		<dict>
+ 			<key>CFBundleURLName</key>
+-			<string>org.mozilla.Client</string>
++			<string>org.autopsy.browser</string>
+ 			<key>CFBundleURLSchemes</key>
+ 			<array>
+ 				<string>$(MOZ_PUBLIC_URL_SCHEME)</string>
+@@ -120,6 +85,8 @@
+ 	<true/>
+ 	<key>LSSupportsOpeningDocumentsInPlace</key>
+ 	<true/>
++	<key>MozAppVersion</key>
++	<string>$(APP_VERSION)</string>
+ 	<key>MozDevelopmentTeam</key>
+ 	<string>$(DEVELOPMENT_TEAM)</string>
+ 	<key>MozInternalURLScheme</key>
+@@ -134,15 +101,17 @@
+ 		<true/>
+ 	</dict>
+ 	<key>NSSpeechRecognitionUsageDescription</key>
+-	<string>This lets Firefox transcribe your audio.</string>
++	<string>This lets Autopsy transcribe your audio.</string>
+ 	<key>NSCameraUsageDescription</key>
+-	<string>Firefox can use your camera to scan QR codes or take photos and video.</string>
++	<string>Autopsy can use your camera to scan QR codes or take photos and video.</string>
+ 	<key>NSFaceIDUsageDescription</key>
+-	<string>Firefox requires Face ID to access your saved passwords and payment methods.</string>
++	<string>Autopsy requires Face ID to access your saved passwords and payment methods.</string>
++	<key>NSLocalNetworkUsageDescription</key>
++	<string>Autopsy connects to your own llama.cpp server on your network, if you choose one for the AI summary.</string>
+ 	<key>NSLocationWhenInUseUsageDescription</key>
+ 	<string>Websites you visit may request your location.</string>
+ 	<key>NSMicrophoneUsageDescription</key>
+-	<string>Firefox uses your microphone to record and upload audio.</string>
++	<string>Autopsy uses your microphone to record and upload audio.</string>
+ 	<key>NSPhotoLibraryAddUsageDescription</key>
+ 	<string>This lets you save photos.</string>
+ 	<key>NSSupportsLiveActivities</key>
+@@ -194,14 +163,6 @@
+ 			<key>UIApplicationShortcutItemType</key>
+ 			<string>$(PRODUCT_BUNDLE_IDENTIFIER).NewPrivateTab</string>
+ 		</dict>
+-		<dict>
+-			<key>UIApplicationShortcutItemIconFile</key>
+-			<string>logoFirefoxLarge</string>
+-			<key>UIApplicationShortcutItemTitle</key>
+-			<string>App Icon</string>
+-			<key>UIApplicationShortcutItemType</key>
+-			<string>$(PRODUCT_BUNDLE_IDENTIFIER).AppIcon</string>
+-		</dict>
+ 	</array>
+ 	<key>UIApplicationSupportsIndirectInputEvents</key>
+ 	<true/>
+diff --git a/firefox-ios/Client/ProfilePrefsReader.swift b/firefox-ios/Client/ProfilePrefsReader.swift
+index 2d7cd9c..fb0865a 100644
+--- a/firefox-ios/Client/ProfilePrefsReader.swift
++++ b/firefox-ios/Client/ProfilePrefsReader.swift
+@@ -15,7 +15,7 @@ struct ProfilePrefsReader {
+     static let prefix = "profile."
+     private let userDefaults: UserDefaultsInterface
+ 
+-    init(userDefaults: UserDefaultsInterface? = UserDefaults(suiteName: AppInfo.sharedContainerIdentifier)) {
++    init(userDefaults: UserDefaultsInterface? = AppInfo.userDefaults(forGroup: AppInfo.sharedContainerIdentifier)) {
+         guard let userDefaults = userDefaults else {
+             fatalError("Failed to create UserDefaults with suite: \(AppInfo.sharedContainerIdentifier)")
+         }
+diff --git a/firefox-ios/Client/RatingPromptManager.swift b/firefox-ios/Client/RatingPromptManager.swift
+index a25d29c..a3fc2ec 100644
+--- a/firefox-ios/Client/RatingPromptManager.swift
++++ b/firefox-ios/Client/RatingPromptManager.swift
+@@ -48,10 +48,7 @@ final class RatingPromptManager {
+     /// Show the in-app rating prompt if needed
+     @MainActor
+     func showRatingPromptIfNeeded() {
+-        if shouldShowPrompt {
+-            requestRatingPrompt()
+-            userDefaults.set(false, forKey: PrefsKeys.ForceShowAppReviewPromptOverride)
+-        }
++        // Autopsy: this app isn't in the App Store, so there is nothing to rate.
+     }
+ 
+     /// Go to the App Store review page of this application
+diff --git a/firefox-ios/Client/ab.lproj/InfoPlist.strings b/firefox-ios/Client/ab.lproj/InfoPlist.strings
+index 7bf5a0f..3912c0a 100644
+--- a/firefox-ios/Client/ab.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/ab.lproj/InfoPlist.strings
+@@ -5,16 +5,16 @@
+ "New Tab" = "Абларҭа ҿыц";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox can use your camera to scan QR codes or take photos and video.";
++"NSCameraUsageDescription" = "Autopsy can use your camera to scan QR codes or take photos and video.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox иаҭахуп Face ID еиқәырханы иҟоу алогинқәеи ишәарҭоу акартақәеи рахь анеиразы.";
++"NSFaceIDUsageDescription" = "Autopsy иаҭахуп Face ID еиқәырханы иҟоу алогинқәеи ишәарҭоу акартақәеи рахь анеиразы.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Уахьнеиуа асаитқәа уахьыҟоу рҳәар рылшоит.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox аудио аҭаҩреи ашьҭыхреи рзы умикрофон ахархәоит.";
++"NSMicrophoneUsageDescription" = "Autopsy аудио аҭаҩреи ашьҭыхреи рзы умикрофон ахархәоит.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Уи шәара ишәылнаршоит афотосахьақәа рыхьчара.";
+diff --git a/firefox-ios/Client/af.lproj/InfoPlist.strings b/firefox-ios/Client/af.lproj/InfoPlist.strings
+index e2fb47b..c4d6004 100644
+--- a/firefox-ios/Client/af.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/af.lproj/InfoPlist.strings
+@@ -5,7 +5,7 @@
+ "New Tab" = "Nuwe oortjie";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox can use your camera to scan QR codes or take photos and video.";
++"NSCameraUsageDescription" = "Autopsy can use your camera to scan QR codes or take photos and video.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Webwerwe wat u besoek kan dalk u ligging vra.";
+diff --git a/firefox-ios/Client/an.lproj/InfoPlist.strings b/firefox-ios/Client/an.lproj/InfoPlist.strings
+index 04d310c..85badd0 100644
+--- a/firefox-ios/Client/an.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/an.lproj/InfoPlist.strings
+@@ -5,10 +5,10 @@
+ "New Tab" = "Nueva pestanya";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox can use your camera to scan QR codes or take photos and video.";
++"NSCameraUsageDescription" = "Autopsy can use your camera to scan QR codes or take photos and video.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox necesita Face ID pa acceder a os tuyos logins guardaus.";
++"NSFaceIDUsageDescription" = "Autopsy necesita Face ID pa acceder a os tuyos logins guardaus.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Los puestos web que vesites pueden solicitar conoixer lo tuyo plazamiento.";
+diff --git a/firefox-ios/Client/anp.lproj/InfoPlist.strings b/firefox-ios/Client/anp.lproj/InfoPlist.strings
+index 40d85df..d1bc6f5 100644
+--- a/firefox-ios/Client/anp.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/anp.lproj/InfoPlist.strings
+@@ -5,7 +5,7 @@
+ "New Tab" = "नया टैब";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox can use your camera to scan QR codes or take photos and video.";
++"NSCameraUsageDescription" = "Autopsy can use your camera to scan QR codes or take photos and video.";
+ 
+ /* Privacy - Face ID Usage Description */
+ "NSFaceIDUsageDescription" = "फायरफॉक्स तोहर पासवर्ड और भुगतान देखे खातिर फेस आईडी चाहे.";
+diff --git a/firefox-ios/Client/ar.lproj/InfoPlist.strings b/firefox-ios/Client/ar.lproj/InfoPlist.strings
+index 8aae128..98860d1 100644
+--- a/firefox-ios/Client/ar.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/ar.lproj/InfoPlist.strings
+@@ -8,16 +8,16 @@
+ "New Tab" = "تبويب جديد";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "يمكن لفايرفوكس استخدام كاميرتك لمسح رموز الاستجابة السريعة أو التقاط الصور وتسجيل الفيديو.";
++"NSCameraUsageDescription" = "يمكن لـ Autopsy استخدام كاميرتك لمسح رموز الاستجابة السريعة أو التقاط الصور وتسجيل الفيديو.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "يتطلب فايرفوكس معرف الوجه للوصول إلى كلمات المرور المحفوظة لديك وطرق الدفع.";
++"NSFaceIDUsageDescription" = "يتطلب Autopsy معرف الوجه للوصول إلى كلمات المرور المحفوظة لديك وطرق الدفع.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "قد تطلب مواقع الويب التي تزورها موقعك.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "يستخدم فايرفوكس ميكروفونك لتسجيل الصوت ورفعه.";
++"NSMicrophoneUsageDescription" = "يستخدم Autopsy ميكروفونك لتسجيل الصوت ورفعه.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "يتيح لك هذا حفظ الصور.";
+@@ -25,3 +25,5 @@
+ /* (No Comment) */
+ "Scan QR Code" = "مسح رمز الاستجابة السريعة";
+ 
++/* Privacy - Local Network Usage Description */
++"NSLocalNetworkUsageDescription" = "يتصل Autopsy بخادم llama.cpp الخاص بك على شبكتك إذا اخترته للملخص الذكي.";
+diff --git a/firefox-ios/Client/ast.lproj/InfoPlist.strings b/firefox-ios/Client/ast.lproj/InfoPlist.strings
+index 9a5f06d..cf1469a 100644
+--- a/firefox-ios/Client/ast.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/ast.lproj/InfoPlist.strings
+@@ -5,16 +5,16 @@
+ "New Tab" = "Llingüeta nueva";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox can use your camera to scan QR codes or take photos and video.";
++"NSCameraUsageDescription" = "Autopsy can use your camera to scan QR codes or take photos and video.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox rique Face ID p'acceder a les contraseñes ya a los métodos de pagu guardaos.";
++"NSFaceIDUsageDescription" = "Autopsy rique Face ID p'acceder a les contraseñes ya a los métodos de pagu guardaos.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Los sitios web que visites puen solicitate la llocalización.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox usa'l micrófonu pa grabar y xubir audiu.";
++"NSMicrophoneUsageDescription" = "Autopsy usa'l micrófonu pa grabar y xubir audiu.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Esto déxate guardar les semeyes.";
+diff --git a/firefox-ios/Client/az.lproj/InfoPlist.strings b/firefox-ios/Client/az.lproj/InfoPlist.strings
+index ab7b1c8..c341d81 100644
+--- a/firefox-ios/Client/az.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/az.lproj/InfoPlist.strings
+@@ -8,10 +8,10 @@
+ "New Tab" = "Yeni Vərəq";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox QR kodları oxutmaq, foto və ya video çəkmək üçün kameranızdan istifadə edə bilər.";
++"NSCameraUsageDescription" = "Autopsy QR kodları oxutmaq, foto və ya video çəkmək üçün kameranızdan istifadə edə bilər.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox yadda saxlanmış parollarınıza və ödəniş üsullarınıza daxil olmaq üçün Face ID tələb edir.";
++"NSFaceIDUsageDescription" = "Autopsy yadda saxlanmış parollarınıza və ödəniş üsullarınıza daxil olmaq üçün Face ID tələb edir.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Daxil olduğunuz saytlar sizin yerinizi soruşa bilərlər.";
+diff --git a/firefox-ios/Client/be.lproj/InfoPlist.strings b/firefox-ios/Client/be.lproj/InfoPlist.strings
+index f888ae6..4c799e4 100644
+--- a/firefox-ios/Client/be.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/be.lproj/InfoPlist.strings
+@@ -5,16 +5,16 @@
+ "New Tab" = "Новая картка";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox can use your camera to scan QR codes or take photos and video.";
++"NSCameraUsageDescription" = "Autopsy can use your camera to scan QR codes or take photos and video.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox патрабуе Face ID для доступу да захаваных пароляў і спосабаў аплаты.";
++"NSFaceIDUsageDescription" = "Autopsy патрабуе Face ID для доступу да захаваных пароляў і спосабаў аплаты.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Вэб-сайты, якія вы наведваеце, могуць запытваць ваша месцазнаходжанне.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox выкарыстоўвае мікрафон для запісу і зацягвання аўдыя.";
++"NSMicrophoneUsageDescription" = "Autopsy выкарыстоўвае мікрафон для запісу і зацягвання аўдыя.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Гэта дазваляе захоўваць фота.";
+diff --git a/firefox-ios/Client/bg.lproj/InfoPlist.strings b/firefox-ios/Client/bg.lproj/InfoPlist.strings
+index 501ca90..5b777e3 100644
+--- a/firefox-ios/Client/bg.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/bg.lproj/InfoPlist.strings
+@@ -8,10 +8,10 @@
+ "New Tab" = "Нов раздел";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox може да използва камерата ви, за да сканира QR кодове или да прави снимки и видео.";
++"NSCameraUsageDescription" = "Autopsy може да използва камерата ви, за да сканира QR кодове или да прави снимки и видео.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox изисква Face ID, за да има достъп до запазените от вас пароли и методи на плащане.";
++"NSFaceIDUsageDescription" = "Autopsy изисква Face ID, за да има достъп до запазените от вас пароли и методи на плащане.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Страниците, които посещавате може да поискат вашето местоположение.";
+diff --git a/firefox-ios/Client/bn.lproj/InfoPlist.strings b/firefox-ios/Client/bn.lproj/InfoPlist.strings
+index f9b70c4..e0b3a92 100644
+--- a/firefox-ios/Client/bn.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/bn.lproj/InfoPlist.strings
+@@ -8,10 +8,10 @@
+ "New Tab" = "নতুন ট্যাব";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox can use your camera to scan QR codes or take photos and video.";
++"NSCameraUsageDescription" = "Autopsy can use your camera to scan QR codes or take photos and video.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "আপনার সংরক্ষিত পাসওয়ার্ড ও পেমেন্টের মাধ্যম অ্যাক্সেস করতে Firefox এর ফেস আইডি প্রয়োজন।";
++"NSFaceIDUsageDescription" = "আপনার সংরক্ষিত পাসওয়ার্ড ও পেমেন্টের মাধ্যম অ্যাক্সেস করতে Autopsy এর ফেস আইডি প্রয়োজন।";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "যে ওয়েবসাইট আপনি ব্রাউজ করছেন, তা আপনার অবস্থান জানতে চাইতে পারে।";
+diff --git a/firefox-ios/Client/bo.lproj/InfoPlist.strings b/firefox-ios/Client/bo.lproj/InfoPlist.strings
+index 7b822e3..f71480e 100644
+--- a/firefox-ios/Client/bo.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/bo.lproj/InfoPlist.strings
+@@ -5,7 +5,7 @@
+ "New Tab" = "New Tab";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox can use your camera to scan QR codes or take photos and video.";
++"NSCameraUsageDescription" = "Autopsy can use your camera to scan QR codes or take photos and video.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Websites you visit may request your location.";
+diff --git a/firefox-ios/Client/br.lproj/InfoPlist.strings b/firefox-ios/Client/br.lproj/InfoPlist.strings
+index fd29557..949e1cc 100644
+--- a/firefox-ios/Client/br.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/br.lproj/InfoPlist.strings
+@@ -8,10 +8,10 @@
+ "New Tab" = "Ivinell nevez";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox a c’hall implijout ho kamera evit c’hwilerviñ kodoù QR pe tapout fotoioù ha videoioù.";
++"NSCameraUsageDescription" = "Autopsy a c’hall implijout ho kamera evit c’hwilerviñ kodoù QR pe tapout fotoioù ha videoioù.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Face ID a zo rekis evit ma c’hallfe kaout Firefox ho kerioù-tremen enrollet hag ho toareoù paeañ.";
++"NSFaceIDUsageDescription" = "Face ID a zo rekis evit ma c’hallfe kaout Autopsy ho kerioù-tremen enrollet hag ho toareoù paeañ.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Lec’hiennoù web a weladennit a c’hall azgoulenn ho lec’hiadur.";
+diff --git a/firefox-ios/Client/bs.lproj/InfoPlist.strings b/firefox-ios/Client/bs.lproj/InfoPlist.strings
+index e323cb9..17ddb3e 100644
+--- a/firefox-ios/Client/bs.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/bs.lproj/InfoPlist.strings
+@@ -5,16 +5,16 @@
+ "New Tab" = "Novi tab";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox can use your camera to scan QR codes or take photos and video.";
++"NSCameraUsageDescription" = "Autopsy can use your camera to scan QR codes or take photos and video.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox zahtijeva Face ID za pristup vašim sačuvanim lozinkama i načinima plaćanja.";
++"NSFaceIDUsageDescription" = "Autopsy zahtijeva Face ID za pristup vašim sačuvanim lozinkama i načinima plaćanja.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Web stranice koje posjećujete mogu zahtjevati vašu lokaciju.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox koristi vaš mikrofon za snimanje i prijenos zvuka.";
++"NSMicrophoneUsageDescription" = "Autopsy koristi vaš mikrofon za snimanje i prijenos zvuka.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Ovo vam omogućava da sačuvate fotografije.";
+diff --git a/firefox-ios/Client/ca.lproj/InfoPlist.strings b/firefox-ios/Client/ca.lproj/InfoPlist.strings
+index ff2b479..52bc3d9 100644
+--- a/firefox-ios/Client/ca.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/ca.lproj/InfoPlist.strings
+@@ -8,10 +8,10 @@
+ "New Tab" = "Pestanya nova";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "El Firefox pot usar la càmera per a escanejar codis QR o fer fotos i vídeos.";
++"NSCameraUsageDescription" = "El Autopsy pot usar la càmera per a escanejar codis QR o fer fotos i vídeos.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "El Firefox necessita el Face ID per accedir a les contrasenyes i formes de pagament que heu desat.";
++"NSFaceIDUsageDescription" = "El Autopsy necessita el Face ID per accedir a les contrasenyes i formes de pagament que heu desat.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Els llocs web que visiteu poden sol·licitar la vostra ubicació.";
+@@ -23,7 +23,7 @@
+ "NSPhotoLibraryAddUsageDescription" = "Això permet desar fotos.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "Això permet al Firefox transcriure el vostre àudio.";
++"NSSpeechRecognitionUsageDescription" = "Això permet al Autopsy transcriure el vostre àudio.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "Escaneja un codi QR";
+diff --git a/firefox-ios/Client/co.lproj/InfoPlist.strings b/firefox-ios/Client/co.lproj/InfoPlist.strings
+index b7cec89..7f415e5 100644
+--- a/firefox-ios/Client/co.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/co.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "Nova unghjetta";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox pò impiegà u vostru apparechju-fotò per analizà i codici QR o per piglià fotò è video.";
++"NSCameraUsageDescription" = "Autopsy pò impiegà u vostru apparechju-fotò per analizà i codici QR o per piglià fotò è video.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox richiede Face ID per accede à e vostre parolle d’intesa è metode di pagamentu arregistrate.";
++"NSFaceIDUsageDescription" = "Autopsy richiede Face ID per accede à e vostre parolle d’intesa è metode di pagamentu arregistrate.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "I siti web chì vò visitate ponu richiede à cunnosce a vostra lucalizazione.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox impiega u vostru microfonu per arregistrà è incaricà schedarii audio.";
++"NSMicrophoneUsageDescription" = "Autopsy impiega u vostru microfonu per arregistrà è incaricà schedarii audio.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Quessu vi permette d’arregistrà fotò.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "Què permette à Firefox di trascrive u to audio.";
++"NSSpeechRecognitionUsageDescription" = "Què permette à Autopsy di trascrive u to audio.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "Analizà un codice QR";
+diff --git a/firefox-ios/Client/cs.lproj/InfoPlist.strings b/firefox-ios/Client/cs.lproj/InfoPlist.strings
+index 5d2a01a..5e43eaa 100644
+--- a/firefox-ios/Client/cs.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/cs.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "Nový panel";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox může použít váš fotoaparát ke skenování QR kódů a pořizování fotografií a videí.";
++"NSCameraUsageDescription" = "Autopsy může použít váš fotoaparát ke skenování QR kódů a pořizování fotografií a videí.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox vyžaduje Face ID pro přístup k uloženým heslům a platebním metodám.";
++"NSFaceIDUsageDescription" = "Autopsy vyžaduje Face ID pro přístup k uloženým heslům a platebním metodám.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Stránky, které navštěvujete, mohou chtít znát vaše umístění.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox používá váš mikrofon k zaznamenávání a odesílání zvuku.";
++"NSMicrophoneUsageDescription" = "Autopsy používá váš mikrofon k zaznamenávání a odesílání zvuku.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Toto vám umožní ukládat fotografie.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "Toto umožňuje Firefoxu přepsat zvuk na text.";
++"NSSpeechRecognitionUsageDescription" = "Toto umožňuje Autopsyu přepsat zvuk na text.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "Skenovat QR kód";
+diff --git a/firefox-ios/Client/cy.lproj/InfoPlist.strings b/firefox-ios/Client/cy.lproj/InfoPlist.strings
+index 5f226a3..65e391d 100644
+--- a/firefox-ios/Client/cy.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/cy.lproj/InfoPlist.strings
+@@ -8,10 +8,10 @@
+ "New Tab" = "Tab Newydd";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Gall Firefox ddefnyddio'ch camera i sganio codau QR neu dynnu lluniau a fideos.";
++"NSCameraUsageDescription" = "Gall Autopsy ddefnyddio'ch camera i sganio codau QR neu dynnu lluniau a fideos.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Mae Firefox angen Face ID i gael mynediad i'ch cyfrineiriau a'ch dulliau talu sydd wedi'u cadw.";
++"NSFaceIDUsageDescription" = "Mae Autopsy angen Face ID i gael mynediad i'ch cyfrineiriau a'ch dulliau talu sydd wedi'u cadw.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Efallai y bydd gwefannau rydych yn ymweld â nhw'n gofyn am eich lleoliad.";
+@@ -23,7 +23,7 @@
+ "NSPhotoLibraryAddUsageDescription" = "Mae hyn yn gadael i chi gadw lluniau.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "Mae hyn yn galluogi Firefox i drawsgrifio'ch sain.";
++"NSSpeechRecognitionUsageDescription" = "Mae hyn yn galluogi Autopsy i drawsgrifio'ch sain.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "Sganiwch y Cod QR";
+diff --git a/firefox-ios/Client/da.lproj/InfoPlist.strings b/firefox-ios/Client/da.lproj/InfoPlist.strings
+index af92b6b..eaada38 100644
+--- a/firefox-ios/Client/da.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/da.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "Nyt faneblad";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox kan bruge dit kamera til at skanne QR-koder, tage billeder og optage video.";
++"NSCameraUsageDescription" = "Autopsy kan bruge dit kamera til at skanne QR-koder, tage billeder og optage video.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox kræver Face ID for at få adgang til dine gemte adgangskoder og betalingsmetoder.";
++"NSFaceIDUsageDescription" = "Autopsy kræver Face ID for at få adgang til dine gemte adgangskoder og betalingsmetoder.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Websteder du besøger kan bede om din position.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox bruger din mikrofon til at optage og uploade lyd.";
++"NSMicrophoneUsageDescription" = "Autopsy bruger din mikrofon til at optage og uploade lyd.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Lader dig gemme fotos.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "Dette lader Firefox transskribere din lyd.";
++"NSSpeechRecognitionUsageDescription" = "Dette lader Autopsy transskribere din lyd.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "Skan QR-kode";
+diff --git a/firefox-ios/Client/de.lproj/InfoPlist.strings b/firefox-ios/Client/de.lproj/InfoPlist.strings
+index 9469eba..8bd0792 100644
+--- a/firefox-ios/Client/de.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/de.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "Neuer Tab";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox kann Ihre Kamera verwenden, um QR-Codes zu scannen oder Fotos und Videos aufzunehmen.";
++"NSCameraUsageDescription" = "Autopsy kann Ihre Kamera verwenden, um QR-Codes zu scannen oder Fotos und Videos aufzunehmen.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox benötigt Face ID, um auf Ihre gespeicherten Passwörter und Zahlungsmethoden zuzugreifen.";
++"NSFaceIDUsageDescription" = "Autopsy benötigt Face ID, um auf Ihre gespeicherten Passwörter und Zahlungsmethoden zuzugreifen.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Von Ihnen besuchte Websites können Ihren Standort abfragen.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox verwendet Ihr Mikrofon, um Sprachaufnahmen aufzunehmen und hochzuladen.";
++"NSMicrophoneUsageDescription" = "Autopsy verwendet Ihr Mikrofon, um Sprachaufnahmen aufzunehmen und hochzuladen.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Damit können Sie Ihre Fotos speichern.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "Dadurch kann Firefox Ihre Audiodaten transkribieren.";
++"NSSpeechRecognitionUsageDescription" = "Dadurch kann Autopsy Ihre Audiodaten transkribieren.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "QR-Code scannen";
+diff --git a/firefox-ios/Client/dsb.lproj/InfoPlist.strings b/firefox-ios/Client/dsb.lproj/InfoPlist.strings
+index 53f0708..93864bd 100644
+--- a/firefox-ios/Client/dsb.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/dsb.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "Nowy rejtarik";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox móžo wašu kameru wužywaś, aby QR-kody scannował abo fota cynił a wideo nagrał.";
++"NSCameraUsageDescription" = "Autopsy móžo wašu kameru wužywaś, aby QR-kody scannował abo fota cynił a wideo nagrał.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox Face ID trjeba, aby pśistup k wašym skłaźonym gronidłam a płaśeńskim metodam měł.";
++"NSFaceIDUsageDescription" = "Autopsy Face ID trjeba, aby pśistup k wašym skłaźonym gronidłam a płaśeńskim metodam měł.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Websedła, kótarež se woglědujośo, pominaju snaź wašo městno.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox waš mikrofon wužywa, aby awdio registrěrował a nagrał.";
++"NSMicrophoneUsageDescription" = "Autopsy waš mikrofon wužywa, aby awdio registrěrował a nagrał.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Z tym móžośo fota składowaś.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "To Firefox zmóžnja, wašo awdio transkriběrowaś.";
++"NSSpeechRecognitionUsageDescription" = "To Autopsy zmóžnja, wašo awdio transkriběrowaś.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "QR-kod scannowaś";
+diff --git a/firefox-ios/Client/el.lproj/InfoPlist.strings b/firefox-ios/Client/el.lproj/InfoPlist.strings
+index 2e7041e..a6119ef 100644
+--- a/firefox-ios/Client/el.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/el.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "Νέα καρτέλα";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Το Firefox μπορεί να χρησιμοποιήσει την κάμερα για σάρωση κωδικών QR ή λήψη φωτογραφιών και βίντεο.";
++"NSCameraUsageDescription" = "Το Autopsy μπορεί να χρησιμοποιήσει την κάμερα για σάρωση κωδικών QR ή λήψη φωτογραφιών και βίντεο.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Το Firefox απαιτεί το Face ID για την πρόσβαση σε αποθηκευμένα συνθηματικά και μεθόδους πληρωμής.";
++"NSFaceIDUsageDescription" = "Το Autopsy απαιτεί το Face ID για την πρόσβαση σε αποθηκευμένα συνθηματικά και μεθόδους πληρωμής.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Οι ιστότοποι που επισκέπτεστε ενδέχεται να ζητήσουν την τοποθεσία σας.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Το Firefox χρησιμοποιεί το μικρόφωνο για την καταγραφή και τη μεταφόρτωση ήχου.";
++"NSMicrophoneUsageDescription" = "Το Autopsy χρησιμοποιεί το μικρόφωνο για την καταγραφή και τη μεταφόρτωση ήχου.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Επιτρέπει την αποθήκευση φωτογραφιών.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "Επιτρέπει στο Firefox τη μετατροπή της ομιλίας σε κείμενο.";
++"NSSpeechRecognitionUsageDescription" = "Επιτρέπει στο Autopsy τη μετατροπή της ομιλίας σε κείμενο.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "Σάρωση κωδικού QR";
+diff --git a/firefox-ios/Client/en-CA.lproj/InfoPlist.strings b/firefox-ios/Client/en-CA.lproj/InfoPlist.strings
+index 79cee06..2068da1 100644
+--- a/firefox-ios/Client/en-CA.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/en-CA.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "New Tab";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox can use your camera to scan QR codes or take photos and video.";
++"NSCameraUsageDescription" = "Autopsy can use your camera to scan QR codes or take photos and video.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox requires Face ID to access your saved passwords and payment methods.";
++"NSFaceIDUsageDescription" = "Autopsy requires Face ID to access your saved passwords and payment methods.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Websites you visit may request your location.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox uses your microphone to record and upload audio.";
++"NSMicrophoneUsageDescription" = "Autopsy uses your microphone to record and upload audio.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "This lets you save photos.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "This lets Firefox transcribe your audio.";
++"NSSpeechRecognitionUsageDescription" = "This lets Autopsy transcribe your audio.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "Scan QR Code";
+diff --git a/firefox-ios/Client/en-GB.lproj/InfoPlist.strings b/firefox-ios/Client/en-GB.lproj/InfoPlist.strings
+index 10b637c..f699bad 100644
+--- a/firefox-ios/Client/en-GB.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/en-GB.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "New Tab";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox can use your camera to scan QR codes or take photos and video.";
++"NSCameraUsageDescription" = "Autopsy can use your camera to scan QR codes or take photos and video.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox requires Face ID to access your saved passwords and payment methods.";
++"NSFaceIDUsageDescription" = "Autopsy requires Face ID to access your saved passwords and payment methods.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Web sites you visit may request your location.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox uses your microphone to record and upload audio.";
++"NSMicrophoneUsageDescription" = "Autopsy uses your microphone to record and upload audio.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "This lets you save photos.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "This lets Firefox transcribe your audio.";
++"NSSpeechRecognitionUsageDescription" = "This lets Autopsy transcribe your audio.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "Scan QR Code";
+diff --git a/firefox-ios/Client/en-US.lproj/InfoPlist.strings b/firefox-ios/Client/en-US.lproj/InfoPlist.strings
+index f31c6ce..2478929 100644
+--- a/firefox-ios/Client/en-US.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/en-US.lproj/InfoPlist.strings
+@@ -8,16 +8,16 @@
+ "New Tab" = "New Tab";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox can use your camera to scan QR codes or take photos and video.";
++"NSCameraUsageDescription" = "Autopsy can use your camera to scan QR codes or take photos and video.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox requires Face ID to access your saved passwords and payment methods.";
++"NSFaceIDUsageDescription" = "Autopsy requires Face ID to access your saved passwords and payment methods.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Websites you visit may request your location.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox uses your microphone to record and upload audio.";
++"NSMicrophoneUsageDescription" = "Autopsy uses your microphone to record and upload audio.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "This lets you save photos.";
+diff --git a/firefox-ios/Client/en.lproj/InfoPlist.strings b/firefox-ios/Client/en.lproj/InfoPlist.strings
+index b42b4b1..7506e38 100644
+--- a/firefox-ios/Client/en.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/en.lproj/InfoPlist.strings
+@@ -1,8 +1,8 @@
+ 
+ NSLocationWhenInUseUsageDescription = "Websites you visit may request your location.";
+ NSPhotoLibraryAddUsageDescription = "This lets you save photos.";
+-NSCameraUsageDescription = "Firefox can use your camera to scan QR codes or take photos and video.";
+-NSMicrophoneUsageDescription = "Firefox uses your microphone to record and upload audio.";
++NSCameraUsageDescription = "Autopsy can use your camera to scan QR codes or take photos and video.";
++NSMicrophoneUsageDescription = "Autopsy uses your microphone to record and upload audio.";
+ "New Tab" = "New Tab";
+ "New Private Tab" = "New Private Tab";
+ "Scan QR Code" = "Scan QR Code";
+diff --git a/firefox-ios/Client/eo.lproj/InfoPlist.strings b/firefox-ios/Client/eo.lproj/InfoPlist.strings
+index 5cfb0dd..77a855b 100644
+--- a/firefox-ios/Client/eo.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/eo.lproj/InfoPlist.strings
+@@ -8,10 +8,10 @@
+ "New Tab" = "Nova langeto";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox povas uzi vian filmilon por skani kodojn QR, foti aŭ filmi.";
++"NSCameraUsageDescription" = "Autopsy povas uzi vian filmilon por skani kodojn QR, foti aŭ filmi.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox postulas Face ID por aliri viajn konservitajn legitimilojn kaj pagmetodojn.";
++"NSFaceIDUsageDescription" = "Autopsy postulas Face ID por aliri viajn konservitajn legitimilojn kaj pagmetodojn.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Retejoj vizititaj de vi povas peti vian lokon.";
+@@ -23,7 +23,7 @@
+ "NSPhotoLibraryAddUsageDescription" = "Tio ĉi permesas al vi konservi fotojn.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "Tio permesas al Firefox transskribi vian voĉon.";
++"NSSpeechRecognitionUsageDescription" = "Tio permesas al Autopsy transskribi vian voĉon.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "Skani kodon QR";
+diff --git a/firefox-ios/Client/es-AR.lproj/InfoPlist.strings b/firefox-ios/Client/es-AR.lproj/InfoPlist.strings
+index 51539f0..a00aa2a 100644
+--- a/firefox-ios/Client/es-AR.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/es-AR.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "Nueva pestaña";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox puede usar tu cámara para escanear códigos QR o tomar fotos y videos.";
++"NSCameraUsageDescription" = "Autopsy puede usar tu cámara para escanear códigos QR o tomar fotos y videos.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox requiere Face ID para acceder a tus contraseñas guardadas y métodos de pago.";
++"NSFaceIDUsageDescription" = "Autopsy requiere Face ID para acceder a tus contraseñas guardadas y métodos de pago.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Los sitios web que visités pueden solicitar tu ubicación.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox usa tu micrófono para grabar y cargar audio.";
++"NSMicrophoneUsageDescription" = "Autopsy usa tu micrófono para grabar y cargar audio.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Esto te permite guardar las fotos.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "Esto permite que Firefox transcriba tu audio.";
++"NSSpeechRecognitionUsageDescription" = "Esto permite que Autopsy transcriba tu audio.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "Escanear código QR";
+diff --git a/firefox-ios/Client/es-CL.lproj/InfoPlist.strings b/firefox-ios/Client/es-CL.lproj/InfoPlist.strings
+index b11f0e0..4456f71 100644
+--- a/firefox-ios/Client/es-CL.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/es-CL.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "Nueva pestaña";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox puede usar tu cámara para escanear códigos QR o tomar fotos y vídeos.";
++"NSCameraUsageDescription" = "Autopsy puede usar tu cámara para escanear códigos QR o tomar fotos y vídeos.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox requiere Face ID para acceder a sus contraseñas guardadas y métodos de pago.";
++"NSFaceIDUsageDescription" = "Autopsy requiere Face ID para acceder a sus contraseñas guardadas y métodos de pago.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Las páginas que visites podrían solicitarte tu ubicación.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox usa tu micrófono para grabar y subir audio.";
++"NSMicrophoneUsageDescription" = "Autopsy usa tu micrófono para grabar y subir audio.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Esto te permite guardar fotos.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "Esto permite que Firefox transcriba tu audio.";
++"NSSpeechRecognitionUsageDescription" = "Esto permite que Autopsy transcriba tu audio.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "Escanear código QR";
+diff --git a/firefox-ios/Client/es-ES.lproj/InfoPlist.strings b/firefox-ios/Client/es-ES.lproj/InfoPlist.strings
+index 94e79ac..eb1ced5 100644
+--- a/firefox-ios/Client/es-ES.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/es-ES.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "Nueva pestaña";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox puede usar tu cámara para escanear códigos QR o realizar fotos y videos.";
++"NSCameraUsageDescription" = "Autopsy puede usar tu cámara para escanear códigos QR o realizar fotos y videos.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox requiere Face ID para acceder a tus contraseñas y métodos de pago guardados.";
++"NSFaceIDUsageDescription" = "Autopsy requiere Face ID para acceder a tus contraseñas y métodos de pago guardados.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Los sitios web que visitas pueden pedir tu ubicación.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox usa tu micrófono para grabar y subir audio.";
++"NSMicrophoneUsageDescription" = "Autopsy usa tu micrófono para grabar y subir audio.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Esto te permite guardar fotos.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "Esto permite que Firefox transcriba tu audio.";
++"NSSpeechRecognitionUsageDescription" = "Esto permite que Autopsy transcriba tu audio.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "Escanear código QR";
+diff --git a/firefox-ios/Client/es-MX.lproj/InfoPlist.strings b/firefox-ios/Client/es-MX.lproj/InfoPlist.strings
+index 3326d69..fb3ffbb 100644
+--- a/firefox-ios/Client/es-MX.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/es-MX.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "Nueva pestaña";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox puede usar tu cámara para escanear códigos QR, tomar fotos o grabar videos.";
++"NSCameraUsageDescription" = "Autopsy puede usar tu cámara para escanear códigos QR, tomar fotos o grabar videos.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox requiere reconocimiento facial con Face ID para acceder a tus contraseñas guardadas y métodos de pago.";
++"NSFaceIDUsageDescription" = "Autopsy requiere reconocimiento facial con Face ID para acceder a tus contraseñas guardadas y métodos de pago.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Los sitios web que visites pueden solicitar tu ubicación.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox usa tu micrófono para grabar y subir audio.";
++"NSMicrophoneUsageDescription" = "Autopsy usa tu micrófono para grabar y subir audio.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Esto permite que guardes tus fotos.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "Esto autoriza a Firefox a transcribir tu audio.";
++"NSSpeechRecognitionUsageDescription" = "Esto autoriza a Autopsy a transcribir tu audio.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "Escanear código QR";
+diff --git a/firefox-ios/Client/es.lproj/InfoPlist.strings b/firefox-ios/Client/es.lproj/InfoPlist.strings
+index 94e79ac..eb1ced5 100644
+--- a/firefox-ios/Client/es.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/es.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "Nueva pestaña";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox puede usar tu cámara para escanear códigos QR o realizar fotos y videos.";
++"NSCameraUsageDescription" = "Autopsy puede usar tu cámara para escanear códigos QR o realizar fotos y videos.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox requiere Face ID para acceder a tus contraseñas y métodos de pago guardados.";
++"NSFaceIDUsageDescription" = "Autopsy requiere Face ID para acceder a tus contraseñas y métodos de pago guardados.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Los sitios web que visitas pueden pedir tu ubicación.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox usa tu micrófono para grabar y subir audio.";
++"NSMicrophoneUsageDescription" = "Autopsy usa tu micrófono para grabar y subir audio.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Esto te permite guardar fotos.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "Esto permite que Firefox transcriba tu audio.";
++"NSSpeechRecognitionUsageDescription" = "Esto permite que Autopsy transcriba tu audio.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "Escanear código QR";
+diff --git a/firefox-ios/Client/et.lproj/InfoPlist.strings b/firefox-ios/Client/et.lproj/InfoPlist.strings
+index ad75293..9a08a0f 100644
+--- a/firefox-ios/Client/et.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/et.lproj/InfoPlist.strings
+@@ -5,16 +5,16 @@
+ "New Tab" = "Uus kaart";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox can use your camera to scan QR codes or take photos and video.";
++"NSCameraUsageDescription" = "Autopsy can use your camera to scan QR codes or take photos and video.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox vajab salvestatud paroolidele ja makseviisidele ligipääsuks Face-ID'd.";
++"NSFaceIDUsageDescription" = "Autopsy vajab salvestatud paroolidele ja makseviisidele ligipääsuks Face-ID'd.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Külastatavad saidid võivad küsida sinu asukohta.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox kasutab mikrofoni heli salvestamiseks ja üleslaadimiseks.";
++"NSMicrophoneUsageDescription" = "Autopsy kasutab mikrofoni heli salvestamiseks ja üleslaadimiseks.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "See võimaldab sul salvestada fotosid.";
+diff --git a/firefox-ios/Client/eu.lproj/InfoPlist.strings b/firefox-ios/Client/eu.lproj/InfoPlist.strings
+index 87fb84c..6876522 100644
+--- a/firefox-ios/Client/eu.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/eu.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "Fitxa berria";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefoxek zure kamera erabil dezake QR kodeak eskaneatu, argazkiak atera eta bideoak grabatzeko.";
++"NSCameraUsageDescription" = "Autopsyek zure kamera erabil dezake QR kodeak eskaneatu, argazkiak atera eta bideoak grabatzeko.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefoxek Face ID behar du zure gordetako pasahitz eta ordainketa metodoetara sarbidea izateko.";
++"NSFaceIDUsageDescription" = "Autopsyek Face ID behar du zure gordetako pasahitz eta ordainketa metodoetara sarbidea izateko.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Bisitatutako webguneek zure kokapena eska lezakete.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefoxek zure mikrofonoa erabiltzen du audioa grabatu eta igotzeko.";
++"NSMicrophoneUsageDescription" = "Autopsyek zure mikrofonoa erabiltzen du audioa grabatu eta igotzeko.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Honekin argazkiak gorde ditzakezu.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "Honek zure audioa transkribatzen uzten dio Firefoxi.";
++"NSSpeechRecognitionUsageDescription" = "Honek zure audioa transkribatzen uzten dio Autopsyi.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "Eskaneatu QR kodea";
+diff --git a/firefox-ios/Client/fa.lproj/InfoPlist.strings b/firefox-ios/Client/fa.lproj/InfoPlist.strings
+index cda2d57..88d9da4 100644
+--- a/firefox-ios/Client/fa.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/fa.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "زبانهٔ جدید";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox از دوربین شما برای اسکن کدهای QR یا گرفتن عکس و ویدیو استفاده می‌کند.";
++"NSCameraUsageDescription" = "Autopsy از دوربین شما برای اسکن کدهای QR یا گرفتن عکس و ویدیو استفاده می‌کند.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox برای دسترسی به گذرواژه‌ها و روش‌های پرداخت ذخیره‌شده شما، به Face ID نیاز دارد.";
++"NSFaceIDUsageDescription" = "Autopsy برای دسترسی به گذرواژه‌ها و روش‌های پرداخت ذخیره‌شده شما، به Face ID نیاز دارد.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "وبگاه‌هایی که شما بازدید می‌کنید، ممکن است موقعیت مکانی شما را درخواست کنند.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox از میکروفون شما برای ضبط و بارگذاری صدا استفاده می‌کند.";
++"NSMicrophoneUsageDescription" = "Autopsy از میکروفون شما برای ضبط و بارگذاری صدا استفاده می‌کند.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "با این می‌توانید عکس‌ها را ذخیره کنید.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "این کار به Firefox اجازه می‌دهد تا صدای شما را به متن تبدیل کند.";
++"NSSpeechRecognitionUsageDescription" = "این کار به Autopsy اجازه می‌دهد تا صدای شما را به متن تبدیل کند.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "اسکن کد QR";
+diff --git a/firefox-ios/Client/fi.lproj/InfoPlist.strings b/firefox-ios/Client/fi.lproj/InfoPlist.strings
+index f65fab3..b54e32c 100644
+--- a/firefox-ios/Client/fi.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/fi.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "Uusi välilehti";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox voi käyttää kameraasi skannatakseen QR-koodeja tai ottaakseen valokuvia ja videoita.";
++"NSCameraUsageDescription" = "Autopsy voi käyttää kameraasi skannatakseen QR-koodeja tai ottaakseen valokuvia ja videoita.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox vaatii Face ID:n käyttääkseen tallennettuja salasanoja ja maksutapoja.";
++"NSFaceIDUsageDescription" = "Autopsy vaatii Face ID:n käyttääkseen tallennettuja salasanoja ja maksutapoja.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Vierailemasi sivustot voivat kysyä lupaa sijaintiisi.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox käyttää mikrofoniasi tallentamaan ja lähettämään ääntä.";
++"NSMicrophoneUsageDescription" = "Autopsy käyttää mikrofoniasi tallentamaan ja lähettämään ääntä.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Näin voit tallentaa kuvia.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "Tämän avulla Firefox voi muuntaa puheesi tekstiksi.";
++"NSSpeechRecognitionUsageDescription" = "Tämän avulla Autopsy voi muuntaa puheesi tekstiksi.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "Skannaa QR-koodi";
+diff --git a/firefox-ios/Client/fil.lproj/InfoPlist.strings b/firefox-ios/Client/fil.lproj/InfoPlist.strings
+index 77e7385..96715b9 100644
+--- a/firefox-ios/Client/fil.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/fil.lproj/InfoPlist.strings
+@@ -5,7 +5,7 @@
+ "New Tab" = "Bagong Tab";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox can use your camera to scan QR codes or take photos and video.";
++"NSCameraUsageDescription" = "Autopsy can use your camera to scan QR codes or take photos and video.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Maaaring hingiin ang iyong lokasyon ng binibisitang website";
+diff --git a/firefox-ios/Client/fr.lproj/InfoPlist.strings b/firefox-ios/Client/fr.lproj/InfoPlist.strings
+index 02101b6..bd03de7 100644
+--- a/firefox-ios/Client/fr.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/fr.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "Nouvel onglet";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox peut utiliser votre appareil photo pour scanner des codes QR ou prendre des photos et vidéos.";
++"NSCameraUsageDescription" = "Autopsy peut utiliser votre appareil photo pour scanner des codes QR ou prendre des photos et vidéos.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox a besoin de Face ID pour accéder à vos mots de passe et moyens de paiement enregistrés.";
++"NSFaceIDUsageDescription" = "Autopsy a besoin de Face ID pour accéder à vos mots de passe et moyens de paiement enregistrés.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Les sites web que vous visitez peuvent demander à connaître votre emplacement.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox utilise votre microphone pour enregistrer et charger des fichiers audio.";
++"NSMicrophoneUsageDescription" = "Autopsy utilise votre microphone pour enregistrer et charger des fichiers audio.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Ceci vous permet d’enregistrer des photos.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "Cela permet à Firefox de transcrire vos contenus audio.";
++"NSSpeechRecognitionUsageDescription" = "Cela permet à Autopsy de transcrire vos contenus audio.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "Scanner un code QR";
+diff --git a/firefox-ios/Client/ga.lproj/InfoPlist.strings b/firefox-ios/Client/ga.lproj/InfoPlist.strings
+index 97d06c0..0c58d46 100644
+--- a/firefox-ios/Client/ga.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/ga.lproj/InfoPlist.strings
+@@ -5,7 +5,7 @@
+ "New Tab" = "Cluaisín Nua";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox can use your camera to scan QR codes or take photos and video.";
++"NSCameraUsageDescription" = "Autopsy can use your camera to scan QR codes or take photos and video.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "D'fhéadfadh suíomhanna a dtugann tú cuairt orthu do láthair a iarraidh.";
+diff --git a/firefox-ios/Client/gd.lproj/InfoPlist.strings b/firefox-ios/Client/gd.lproj/InfoPlist.strings
+index 13cb862..29ffe61 100644
+--- a/firefox-ios/Client/gd.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/gd.lproj/InfoPlist.strings
+@@ -5,10 +5,10 @@
+ "New Tab" = "Taba ùr";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox can use your camera to scan QR codes or take photos and video.";
++"NSCameraUsageDescription" = "Autopsy can use your camera to scan QR codes or take photos and video.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Feumaidh Firefox Face ID mus fhaigh e cothrom air na faclan-faire is dòighean pàighidh a shàbhail thu.";
++"NSFaceIDUsageDescription" = "Feumaidh Autopsy Face ID mus fhaigh e cothrom air na faclan-faire is dòighean pàighidh a shàbhail thu.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Dh’fhaoidte gun iarr làraichean-lìn air an tadhal thu d’ ionad.";
+diff --git a/firefox-ios/Client/gl.lproj/InfoPlist.strings b/firefox-ios/Client/gl.lproj/InfoPlist.strings
+index e2abb14..5b00f98 100644
+--- a/firefox-ios/Client/gl.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/gl.lproj/InfoPlist.strings
+@@ -5,10 +5,10 @@
+ "New Tab" = "Nova lapela";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox can use your camera to scan QR codes or take photos and video.";
++"NSCameraUsageDescription" = "Autopsy can use your camera to scan QR codes or take photos and video.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox require Face ID para acceder aos teus contrasinais e aos métodos de pago gardados.";
++"NSFaceIDUsageDescription" = "Autopsy require Face ID para acceder aos teus contrasinais e aos métodos de pago gardados.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Os sitios web que visita poden solicitar a súa localización.";
+diff --git a/firefox-ios/Client/gu-IN.lproj/InfoPlist.strings b/firefox-ios/Client/gu-IN.lproj/InfoPlist.strings
+index 9810753..c03584c 100644
+--- a/firefox-ios/Client/gu-IN.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/gu-IN.lproj/InfoPlist.strings
+@@ -5,7 +5,7 @@
+ "New Tab" = "નવું ટેબ";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox can use your camera to scan QR codes or take photos and video.";
++"NSCameraUsageDescription" = "Autopsy can use your camera to scan QR codes or take photos and video.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "તમે મુલાકાત લો છો તે વેબસાઇટ્સ તમારા સ્થાનની વિનંતી કરી શકે છે.";
+diff --git a/firefox-ios/Client/he.lproj/InfoPlist.strings b/firefox-ios/Client/he.lproj/InfoPlist.strings
+index 20aca01..ef3cf63 100644
+--- a/firefox-ios/Client/he.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/he.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "לשונית חדשה";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "‏Firefox יכול להשתמש במצלמה שלך כדי לסרוק קודי QR או לצלם תמונות ולהסריט סרטונים.";
++"NSCameraUsageDescription" = "‏Autopsy יכול להשתמש במצלמה שלך כדי לסרוק קודי QR או לצלם תמונות ולהסריט סרטונים.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox‏ דורש שימוש ב־Face ID כדי לגשת לססמאות ולאמצעי התשלום השמורים שלך.";
++"NSFaceIDUsageDescription" = "Autopsy‏ דורש שימוש ב־Face ID כדי לגשת לססמאות ולאמצעי התשלום השמורים שלך.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "אתרים בשימושך עשויים לבקש ממך את המיקום שלך.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "‏Firefox משתמש במיקרופון שלך כדי להקליט ולהעלות אודיו.";
++"NSMicrophoneUsageDescription" = "‏Autopsy משתמש במיקרופון שלך כדי להקליט ולהעלות אודיו.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "זה מאפשר לך לשמור תמונות.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "זה מאפשר ל־Firefox לתמלל את האודיו שלך.";
++"NSSpeechRecognitionUsageDescription" = "זה מאפשר ל־Autopsy לתמלל את האודיו שלך.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "סריקת קוד QR";
+diff --git a/firefox-ios/Client/hi-IN.lproj/InfoPlist.strings b/firefox-ios/Client/hi-IN.lproj/InfoPlist.strings
+index 3ccfbdc..1df1f59 100644
+--- a/firefox-ios/Client/hi-IN.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/hi-IN.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "नया टैब";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox आपके कैमरे का इस्तेमाल QR कोड स्कैन करने या फ़ोटो और वीडियो लेने के लिए कर सकता है।";
++"NSCameraUsageDescription" = "Autopsy आपके कैमरे का इस्तेमाल QR कोड स्कैन करने या फ़ोटो और वीडियो लेने के लिए कर सकता है।";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "आपके सेव किए गए पासवर्ड और पेमेंट के तरीके एक्सेस करने के लिए Firefox को Face ID की ज़रूरत है।";
++"NSFaceIDUsageDescription" = "आपके सेव किए गए पासवर्ड और पेमेंट के तरीके एक्सेस करने के लिए Autopsy को Face ID की ज़रूरत है।";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "आप जिन वेबसाइटों पर जाते हैं, वे आपकी लोकेशन का अनुरोध कर सकती हैं।";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox ऑडियो रिकॉर्ड और अपलोड करने के लिए आपके माइक्रोफ़ोन का इस्तेमाल करता है।";
++"NSMicrophoneUsageDescription" = "Autopsy ऑडियो रिकॉर्ड और अपलोड करने के लिए आपके माइक्रोफ़ोन का इस्तेमाल करता है।";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "इससे आप फ़ोटो सेव कर सकते हैं।";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "इससे Firefox आपके ऑडियो को टेक्स्ट में बदल सकता है।";
++"NSSpeechRecognitionUsageDescription" = "इससे Autopsy आपके ऑडियो को टेक्स्ट में बदल सकता है।";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "QR कोड स्कैन करें";
+diff --git a/firefox-ios/Client/hr.lproj/InfoPlist.strings b/firefox-ios/Client/hr.lproj/InfoPlist.strings
+index baf7900..29073c7 100644
+--- a/firefox-ios/Client/hr.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/hr.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "Nova kartica";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox može koristiti tvoju kameru za skeniranje QR kodova ili snimanje fotografija i videa.";
++"NSCameraUsageDescription" = "Autopsy može koristiti tvoju kameru za skeniranje QR kodova ili snimanje fotografija i videa.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox zahtijeva Face ID za pristup tvojim spremljenim lozinkama i načinima plaćanja.";
++"NSFaceIDUsageDescription" = "Autopsy zahtijeva Face ID za pristup tvojim spremljenim lozinkama i načinima plaćanja.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Web stranice koje posjećuješ mogu zatražiti tvoju lokaciju.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox koristi tvoj mikrofon za snimanje i prijenos audiosnimaka.";
++"NSMicrophoneUsageDescription" = "Autopsy koristi tvoj mikrofon za snimanje i prijenos audiosnimaka.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Ovo omogućuje spremanje fotografija.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "Ovo omogućuje Firefoxu transkribirati audio snimku.";
++"NSSpeechRecognitionUsageDescription" = "Ovo omogućuje Autopsyu transkribirati audio snimku.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "Snimi QR kod";
+diff --git a/firefox-ios/Client/hsb.lproj/InfoPlist.strings b/firefox-ios/Client/hsb.lproj/InfoPlist.strings
+index 6921ac0..05f2aa8 100644
+--- a/firefox-ios/Client/hsb.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/hsb.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "Nowy rajtark";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox móže wašu kameru wužiwać, zo by QR-kody skenował abo fota činił a wideja natočił.";
++"NSCameraUsageDescription" = "Autopsy móže wašu kameru wužiwać, zo by QR-kody skenował abo fota činił a wideja natočił.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox Face ID trjeba, zo by přistup k wašim składowanym hesłam a płaćenskim metodam měł.";
++"NSFaceIDUsageDescription" = "Autopsy Face ID trjeba, zo by přistup k wašim składowanym hesłam a płaćenskim metodam měł.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Websydła, kotrež wopytujeće, snano waše stejnišćo žadaja.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox waš mikrofon wužiwa, zo by awdijo natočił a nahrał.";
++"NSMicrophoneUsageDescription" = "Autopsy waš mikrofon wužiwa, zo by awdijo natočił a nahrał.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Z tym móžeće fota składować.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "To Firefox zmóžnja, waše awdijo transkribować.";
++"NSSpeechRecognitionUsageDescription" = "To Autopsy zmóžnja, waše awdijo transkribować.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "QR-kod skenować";
+diff --git a/firefox-ios/Client/hu.lproj/InfoPlist.strings b/firefox-ios/Client/hu.lproj/InfoPlist.strings
+index 7320e75..79a32fb 100644
+--- a/firefox-ios/Client/hu.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/hu.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "Új lap";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "A Firefox használhatja a kameráját, hogy QR-kódokat olvasson le, vagy fényképeket és videókat készítsen.";
++"NSCameraUsageDescription" = "A Autopsy használhatja a kameráját, hogy QR-kódokat olvasson le, vagy fényképeket és videókat készítsen.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "A Firefox a Face ID-t igényli a mentett jelszavak és a fizetési módok eléréséhez.";
++"NSFaceIDUsageDescription" = "A Autopsy a Face ID-t igényli a mentett jelszavak és a fizetési módok eléréséhez.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "A meglátogatott webhelyek kérhetik az Ön helyét.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "A Firefox a mikrofonját használja, hogy hangokat vegyen fel és töltsön fel.";
++"NSMicrophoneUsageDescription" = "A Autopsy a mikrofonját használja, hogy hangokat vegyen fel és töltsön fel.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Ezzel lementheti a képeket.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "Ez lehetővé teszi, hogy a Firefox leiratozza az Ön hangját.";
++"NSSpeechRecognitionUsageDescription" = "Ez lehetővé teszi, hogy a Autopsy leiratozza az Ön hangját.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "QR-kód leolvasása";
+diff --git a/firefox-ios/Client/hy-AM.lproj/InfoPlist.strings b/firefox-ios/Client/hy-AM.lproj/InfoPlist.strings
+index 4738698..8096cc2 100644
+--- a/firefox-ios/Client/hy-AM.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/hy-AM.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "Նոր ներդիր";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox-ը կարող է օգտագործել Ձեր տեսախցիկը՝ սկանավորելու QR կոդերը և լուսանկարելու ու տեսանկարելու համար:";
++"NSCameraUsageDescription" = "Autopsy-ը կարող է օգտագործել Ձեր տեսախցիկը՝ սկանավորելու QR կոդերը և լուսանկարելու ու տեսանկարելու համար:";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox-ը պահանջում է Face ID՝ Ձեր պահված գաղտնաբառերին և վճարման եղանակներին հասանելիություն ունենալու համար:";
++"NSFaceIDUsageDescription" = "Autopsy-ը պահանջում է Face ID՝ Ձեր պահված գաղտնաբառերին և վճարման եղանակներին հասանելիություն ունենալու համար:";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Ձեր այցելած կայքերը կարող են հարցնել ձեր տեղադրությունը։";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox-ն օգտագործում է Ձեր խոսափողը՝ ձայնագրման և ձայնանյութի վերբեռնման համար:";
++"NSMicrophoneUsageDescription" = "Autopsy-ն օգտագործում է Ձեր խոսափողը՝ ձայնագրման և ձայնանյութի վերբեռնման համար:";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Սա ձեզ թույլ է տալիս պահպանել լուսանկարներ։";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "Սա թույլ է տալիս Firefox-ին տառադարձել ձեր ձայնը։";
++"NSSpeechRecognitionUsageDescription" = "Սա թույլ է տալիս Autopsy-ին տառադարձել ձեր ձայնը։";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "Սկանավորել QR կոդը";
+diff --git a/firefox-ios/Client/ia.lproj/InfoPlist.strings b/firefox-ios/Client/ia.lproj/InfoPlist.strings
+index ab88e8d..f6dced6 100644
+--- a/firefox-ios/Client/ia.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/ia.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "Nove scheda";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox pote usar tu camera pro scander codices QR e pro prender photos e videos.";
++"NSCameraUsageDescription" = "Autopsy pote usar tu camera pro scander codices QR e pro prender photos e videos.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox require Face ID pro acceder a tu contrasignos e methodos de pagamento salvate.";
++"NSFaceIDUsageDescription" = "Autopsy require Face ID pro acceder a tu contrasignos e methodos de pagamento salvate.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Le sitos web que tu visita pote requestar tu position geographic.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox usa tu microphono pro registrar e incargar audio.";
++"NSMicrophoneUsageDescription" = "Autopsy usa tu microphono pro registrar e incargar audio.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Isto te permitte salvar photos.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "Isto consenti a Firefox de transcriber tu audio.";
++"NSSpeechRecognitionUsageDescription" = "Isto consenti a Autopsy de transcriber tu audio.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "Scannar codice QR";
+diff --git a/firefox-ios/Client/id.lproj/InfoPlist.strings b/firefox-ios/Client/id.lproj/InfoPlist.strings
+index 18fac18..606a984 100644
+--- a/firefox-ios/Client/id.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/id.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "Tab Baru";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox dapat menggunakan kamera Anda untuk memindai kode QR atau mengambil foto dan video.";
++"NSCameraUsageDescription" = "Autopsy dapat menggunakan kamera Anda untuk memindai kode QR atau mengambil foto dan video.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox memerlukan Face ID untuk mengakses kata sandi dan metode pembayaran Anda yang tersimpan.";
++"NSFaceIDUsageDescription" = "Autopsy memerlukan Face ID untuk mengakses kata sandi dan metode pembayaran Anda yang tersimpan.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Situs web yang Anda kunjungi dapat meminta lokasi Anda.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox menggunakan mikrofon Anda untuk merekam dan mengunggah audio.";
++"NSMicrophoneUsageDescription" = "Autopsy menggunakan mikrofon Anda untuk merekam dan mengunggah audio.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Ini memungkinkan Anda menyimpan foto.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "Ini memungkinkan Firefox mengubah audio Anda menjadi teks.";
++"NSSpeechRecognitionUsageDescription" = "Ini memungkinkan Autopsy mengubah audio Anda menjadi teks.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "Pindai Kode QR";
+diff --git a/firefox-ios/Client/is.lproj/InfoPlist.strings b/firefox-ios/Client/is.lproj/InfoPlist.strings
+index 409737b..7591db0 100644
+--- a/firefox-ios/Client/is.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/is.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "Nýr flipi";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox notar myndavélina þína til að skanna QR-kóða og taka myndir og myndskeið.";
++"NSCameraUsageDescription" = "Autopsy notar myndavélina þína til að skanna QR-kóða og taka myndir og myndskeið.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox krefst notkunar Face ID til að fá aðgang að vistuðum lykilorðum þínum og greiðslumátum.";
++"NSFaceIDUsageDescription" = "Autopsy krefst notkunar Face ID til að fá aðgang að vistuðum lykilorðum þínum og greiðslumátum.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Vefsvæði sem þú skoðar gætu beðið um staðsetninguna þína.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox notar hljóðnemann þinn til að taka upp og senda inn hljóð.";
++"NSMicrophoneUsageDescription" = "Autopsy notar hljóðnemann þinn til að taka upp og senda inn hljóð.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Hér getur þú vistað myndir.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "Þetta gerir Firefox kleift að umrita hljóðið þitt.";
++"NSSpeechRecognitionUsageDescription" = "Þetta gerir Autopsy kleift að umrita hljóðið þitt.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "Skanna QR-kóða";
+diff --git a/firefox-ios/Client/it.lproj/InfoPlist.strings b/firefox-ios/Client/it.lproj/InfoPlist.strings
+index 26547ea..8fa257b 100644
+--- a/firefox-ios/Client/it.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/it.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "Nuova scheda";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox può utilizzare la fotocamera per eseguire la scansione di codici QR, scattare foto e registrare video.";
++"NSCameraUsageDescription" = "Autopsy può utilizzare la fotocamera per eseguire la scansione di codici QR, scattare foto e registrare video.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox richiede Face ID per accedere alle password e ai metodi di pagamento salvati.";
++"NSFaceIDUsageDescription" = "Autopsy richiede Face ID per accedere alle password e ai metodi di pagamento salvati.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "I siti web visitati potrebbero richiedere la posizione corrente.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox utilizza il microfono per registrare e caricare audio.";
++"NSMicrophoneUsageDescription" = "Autopsy utilizza il microfono per registrare e caricare audio.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Consente di salvare le foto.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "Consente a Firefox di trascrivere il tuo audio.";
++"NSSpeechRecognitionUsageDescription" = "Consente a Autopsy di trascrivere il tuo audio.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "Scansiona codice QR";
+diff --git a/firefox-ios/Client/ja.lproj/InfoPlist.strings b/firefox-ios/Client/ja.lproj/InfoPlist.strings
+index d3b1d76..9a7a166 100644
+--- a/firefox-ios/Client/ja.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/ja.lproj/InfoPlist.strings
+@@ -8,7 +8,7 @@
+ "New Tab" = "新規タブ";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox が QR コードのスキャンや写真、動画を撮影するためにカメラを使用します。";
++"NSCameraUsageDescription" = "Autopsy が QR コードのスキャンや写真、動画を撮影するためにカメラを使用します。";
+ 
+ /* Privacy - Face ID Usage Description */
+ "NSFaceIDUsageDescription" = "保存されたログイン情報と暗号化されたカード情報にアクセスするには Face ID が必要です。";
+@@ -17,13 +17,13 @@
+ "NSLocationWhenInUseUsageDescription" = "訪れたウェブサイトがあなたの位置情報を要求しています。";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox が音声を録音してアップロードするためにマイクを使用します。";
++"NSMicrophoneUsageDescription" = "Autopsy が音声を録音してアップロードするためにマイクを使用します。";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "これにより写真を保存できます。";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "Firefox があなたの音声を文字に変換するために使用します。";
++"NSSpeechRecognitionUsageDescription" = "Autopsy があなたの音声を文字に変換するために使用します。";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "QR コードをスキャン";
+diff --git a/firefox-ios/Client/jv.lproj/InfoPlist.strings b/firefox-ios/Client/jv.lproj/InfoPlist.strings
+index 373ecfb..8fa1602 100644
+--- a/firefox-ios/Client/jv.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/jv.lproj/InfoPlist.strings
+@@ -5,7 +5,7 @@
+ "New Tab" = "Tab Anyar";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox can use your camera to scan QR codes or take photos and video.";
++"NSCameraUsageDescription" = "Autopsy can use your camera to scan QR codes or take photos and video.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Situs kang sampéyan tiliki njaluk lokasi sampéyan.";
+diff --git a/firefox-ios/Client/ka.lproj/InfoPlist.strings b/firefox-ios/Client/ka.lproj/InfoPlist.strings
+index 76d3af0..bd32d07 100644
+--- a/firefox-ios/Client/ka.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/ka.lproj/InfoPlist.strings
+@@ -8,10 +8,10 @@
+ "New Tab" = "ახალი ჩანართი";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox შეძლებს გამოიყენოს თქვენი კამერა QR-კოდების წასაკითხად ან სურათისა თU ვიდეოს გადასაღებად.";
++"NSCameraUsageDescription" = "Autopsy შეძლებს გამოიყენოს თქვენი კამერა QR-კოდების წასაკითხად ან სურათისა თU ვიდეოს გადასაღებად.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox-ს ესაჭიროება Face ID შენახულ პაროლებსა და გადახდის საშუალებებთან წდვომისთვის.";
++"NSFaceIDUsageDescription" = "Autopsy-ს ესაჭიროება Face ID შენახულ პაროლებსა და გადახდის საშუალებებთან წდვომისთვის.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "ვებსაიტებმა, შესაძლოა მოითხოვოს თქვენი მდებარეობის მონაცემები.";
+@@ -23,7 +23,7 @@
+ "NSPhotoLibraryAddUsageDescription" = "სურათების შენახვის საშუალებას იძლევა.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "ამის მეშვეობით Firefox თქვენს ხმას ნაწერად აქცევს.";
++"NSSpeechRecognitionUsageDescription" = "ამის მეშვეობით Autopsy თქვენს ხმას ნაწერად აქცევს.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "QR კოდის წაკითხვა";
+diff --git a/firefox-ios/Client/kab.lproj/InfoPlist.strings b/firefox-ios/Client/kab.lproj/InfoPlist.strings
+index 92f720b..c93d8d1 100644
+--- a/firefox-ios/Client/kab.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/kab.lproj/InfoPlist.strings
+@@ -8,10 +8,10 @@
+ "New Tab" = "Iccer amaynut";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox can use your camera to scan QR codes or take photos and video.";
++"NSCameraUsageDescription" = "Autopsy can use your camera to scan QR codes or take photos and video.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox yesra Face ID i unekcum ɣer wawalen-ik·im uffiren d tarrayin n uxelleṣ yettwawgelhen.";
++"NSFaceIDUsageDescription" = "Autopsy yesra Face ID i unekcum ɣer wawalen-ik·im uffiren d tarrayin n uxelleṣ yettwawgelhen.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Ismal web iɣer trezzuḍ zemren ad sutren adig-inek.";
+diff --git a/firefox-ios/Client/kk.lproj/InfoPlist.strings b/firefox-ios/Client/kk.lproj/InfoPlist.strings
+index 96bab26..7ac92ba 100644
+--- a/firefox-ios/Client/kk.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/kk.lproj/InfoPlist.strings
+@@ -8,10 +8,10 @@
+ "New Tab" = "Жаңа бет";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox сіздің камераңызды QR кодтарын сканерлеу немесе фотосуреттер мен видеоларды түсіру үшін пайдалана алады.";
++"NSCameraUsageDescription" = "Autopsy сіздің камераңызды QR кодтарын сканерлеу немесе фотосуреттер мен видеоларды түсіру үшін пайдалана алады.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Сақталған парольдер мен төлем әдістеріне қол жеткізу үшін Firefox Face ID қажет етеді.";
++"NSFaceIDUsageDescription" = "Сақталған парольдер мен төлем әдістеріне қол жеткізу үшін Autopsy Face ID қажет етеді.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Сіз ашатын веб-сайттар сізден орналасуыңызды сұрауы мүмкін.";
+@@ -23,7 +23,7 @@
+ "NSPhotoLibraryAddUsageDescription" = "Бұл көмегімен фотоларды сақтауға болады.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "Бұл Firefox-қа аудиоңызды транскрипциялауға мүмкіндік береді.";
++"NSSpeechRecognitionUsageDescription" = "Бұл Autopsy-қа аудиоңызды транскрипциялауға мүмкіндік береді.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "QR кодын сканерлеу";
+diff --git a/firefox-ios/Client/km.lproj/InfoPlist.strings b/firefox-ios/Client/km.lproj/InfoPlist.strings
+index d3ce2fa..696fa43 100644
+--- a/firefox-ios/Client/km.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/km.lproj/InfoPlist.strings
+@@ -8,16 +8,16 @@
+ "New Tab" = "ផ្ទាំងថ្មី";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox អាចប្រើប្រាស់កាមេរ៉ារបស់អ្នក ដើម្បីស្គែនកូដឃ្យូអ៝ ឬក៏ថតរូបនិងវីដេអូ។";
++"NSCameraUsageDescription" = "Autopsy អាចប្រើប្រាស់កាមេរ៉ារបស់អ្នក ដើម្បីស្គែនកូដឃ្យូអ៝ ឬក៏ថតរូបនិងវីដេអូ។";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox តម្រូវឱ្យមាន Face ID ដើម្បីអាក់សេសពាក្យសម្ងាត់ និងវិធីបង់ប្រាក់ដែលអ្នកបានរក្សាទុក។";
++"NSFaceIDUsageDescription" = "Autopsy តម្រូវឱ្យមាន Face ID ដើម្បីអាក់សេសពាក្យសម្ងាត់ និងវិធីបង់ប្រាក់ដែលអ្នកបានរក្សាទុក។";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "វេបសាយដែលអ្នកទស្សនាប្រហែលជាស្នើសុំទីតាំងរបស់អ្នក។";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox ប្រើប្រាស់ម៉ាយក្រូផូនរបស់អ្នក ដើម្បីថតនិងអាប់ឡូដនូវអូឌីយោ។";
++"NSMicrophoneUsageDescription" = "Autopsy ប្រើប្រាស់ម៉ាយក្រូផូនរបស់អ្នក ដើម្បីថតនិងអាប់ឡូដនូវអូឌីយោ។";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "វាអនុញ្ញាតឱ្យអ្នករក្សាទុករូបថតបាន។";
+diff --git a/firefox-ios/Client/kn.lproj/InfoPlist.strings b/firefox-ios/Client/kn.lproj/InfoPlist.strings
+index 17ed917..81cf7c6 100644
+--- a/firefox-ios/Client/kn.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/kn.lproj/InfoPlist.strings
+@@ -5,7 +5,7 @@
+ "New Tab" = "ಹೊಸ ಟ್ಯಾಬ್‍";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox can use your camera to scan QR codes or take photos and video.";
++"NSCameraUsageDescription" = "Autopsy can use your camera to scan QR codes or take photos and video.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "‍ನೀವು ಭೇಟಿ ನೀಡುವ ಜಾಲತಾಣಗಳು ನಿಮ್ಮ ಸ್ಥಳ ಮಾಹಿತಿಯನ್ನು ಕೇಳಬಹುದು.";
+diff --git a/firefox-ios/Client/ko.lproj/InfoPlist.strings b/firefox-ios/Client/ko.lproj/InfoPlist.strings
+index f2d92f1..8b87d04 100644
+--- a/firefox-ios/Client/ko.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/ko.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "새 탭";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox는 QR코드를 스캔하거나 사진이나 동영상을 찍을 때 카메라를 사용할 수 있습니다.";
++"NSCameraUsageDescription" = "Autopsy는 QR코드를 스캔하거나 사진이나 동영상을 찍을 때 카메라를 사용할 수 있습니다.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox가 저장된 비밀번호와 결제 방법에 접근하려면 Face ID가 필요합니다.";
++"NSFaceIDUsageDescription" = "Autopsy가 저장된 비밀번호와 결제 방법에 접근하려면 Face ID가 필요합니다.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "방문한 웹사이트에서 위치 정보를 요청할 수 있습니다.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox가 오디오 녹음 및 업로드를 하기 위해 마이크를 사용합니다.";
++"NSMicrophoneUsageDescription" = "Autopsy가 오디오 녹음 및 업로드를 하기 위해 마이크를 사용합니다.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "사진을 저장할 수 있게 합니다.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "Firefox가 오디오를 텍스트로 변환할 수 있게 합니다.";
++"NSSpeechRecognitionUsageDescription" = "Autopsy가 오디오를 텍스트로 변환할 수 있게 합니다.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "QR 코드 스캔";
+diff --git a/firefox-ios/Client/lo.lproj/InfoPlist.strings b/firefox-ios/Client/lo.lproj/InfoPlist.strings
+index f640e28..90fad74 100644
+--- a/firefox-ios/Client/lo.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/lo.lproj/InfoPlist.strings
+@@ -8,10 +8,10 @@
+ "New Tab" = "ແທັບໃຫມ່";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox can use your camera to scan QR codes or take photos and video.";
++"NSCameraUsageDescription" = "Autopsy can use your camera to scan QR codes or take photos and video.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox ຕ້ອງການ Face ID ເພື່ອເຂົ້າເຖິງລະຫັດຜ່ານທີ່ບັນທຶກໄວ້ ແລະ ວິທີການຊໍາລະເງິນຂອງທ່ານ.";
++"NSFaceIDUsageDescription" = "Autopsy ຕ້ອງການ Face ID ເພື່ອເຂົ້າເຖິງລະຫັດຜ່ານທີ່ບັນທຶກໄວ້ ແລະ ວິທີການຊໍາລະເງິນຂອງທ່ານ.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "ເວັບໄຊທ໌ທີ່ທ່ານເຂົ້າໄປອາດຈະຕ້ອງການຕຳແຫນ່ງທີຢູ່ຂອງທ່ານ";
+diff --git a/firefox-ios/Client/lt.lproj/InfoPlist.strings b/firefox-ios/Client/lt.lproj/InfoPlist.strings
+index 9f680a3..b4176d7 100644
+--- a/firefox-ios/Client/lt.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/lt.lproj/InfoPlist.strings
+@@ -5,13 +5,13 @@
+ "New Tab" = "Nauja kortelė";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox can use your camera to scan QR codes or take photos and video.";
++"NSCameraUsageDescription" = "Autopsy can use your camera to scan QR codes or take photos and video.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Svetainės gali teirautis jūsų buvimo vietos.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "„Firefox“ naudoja jūsų mikrofoną garso įrašymui ir įkėlimui.";
++"NSMicrophoneUsageDescription" = "„Autopsy“ naudoja jūsų mikrofoną garso įrašymui ir įkėlimui.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Tai jums leis įrašyti nuotraukas.";
+diff --git a/firefox-ios/Client/lv.lproj/InfoPlist.strings b/firefox-ios/Client/lv.lproj/InfoPlist.strings
+index 2fd9404..3152120 100644
+--- a/firefox-ios/Client/lv.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/lv.lproj/InfoPlist.strings
+@@ -8,10 +8,10 @@
+ "New Tab" = "Jauna cilne";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox var izmantot jūsu kameru, lai skenētu QR kodus vai uzņemtu fotoattēlus un video.";
++"NSCameraUsageDescription" = "Autopsy var izmantot jūsu kameru, lai skenētu QR kodus vai uzņemtu fotoattēlus un video.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox ir nepieciešams Face ID, lai piekļūtu saglabātajām parolēm un maksājumu veidiem.";
++"NSFaceIDUsageDescription" = "Autopsy ir nepieciešams Face ID, lai piekļūtu saglabātajām parolēm un maksājumu veidiem.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Lapas, ko apmeklējat var prasīt jūsu atrašanās vietu.";
+@@ -23,7 +23,7 @@
+ "NSPhotoLibraryAddUsageDescription" = "Tas ļauj saglabāt foto.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "Tas ļauj Firefox pārvērst jūsu audio tekstā.";
++"NSSpeechRecognitionUsageDescription" = "Tas ļauj Autopsy pārvērst jūsu audio tekstā.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "Skanēt QR kodu";
+diff --git a/firefox-ios/Client/ml.lproj/InfoPlist.strings b/firefox-ios/Client/ml.lproj/InfoPlist.strings
+index ddb4eaf..348101a 100644
+--- a/firefox-ios/Client/ml.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/ml.lproj/InfoPlist.strings
+@@ -8,7 +8,7 @@
+ "New Tab" = "പുതിയ ടാബ്";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox can use your camera to scan QR codes or take photos and video.";
++"NSCameraUsageDescription" = "Autopsy can use your camera to scan QR codes or take photos and video.";
+ 
+ /* Privacy - Face ID Usage Description */
+ "NSFaceIDUsageDescription" = "താങ്ങളുടെ കരുതിവച്ച പ്രവേശിക്കലുകൾ ഉപയോഗിക്കാൻ ഫയർഫോക്സിന് മുഖതിരിച്ചറിയൽരേഖ ആവശ്യമാണ്.";
+diff --git a/firefox-ios/Client/mr.lproj/InfoPlist.strings b/firefox-ios/Client/mr.lproj/InfoPlist.strings
+index e638988..a2c6315 100644
+--- a/firefox-ios/Client/mr.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/mr.lproj/InfoPlist.strings
+@@ -5,7 +5,7 @@
+ "New Tab" = "नवीन टॅब";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox can use your camera to scan QR codes or take photos and video.";
++"NSCameraUsageDescription" = "Autopsy can use your camera to scan QR codes or take photos and video.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "आपण भेट देता त्या वेबसाइट आपल्या स्थानाची विनंती करू शकतात.";
+diff --git a/firefox-ios/Client/ms.lproj/InfoPlist.strings b/firefox-ios/Client/ms.lproj/InfoPlist.strings
+index 6f4092c..8410b97 100644
+--- a/firefox-ios/Client/ms.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/ms.lproj/InfoPlist.strings
+@@ -5,7 +5,7 @@
+ "New Tab" = "Tab Baru";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox can use your camera to scan QR codes or take photos and video.";
++"NSCameraUsageDescription" = "Autopsy can use your camera to scan QR codes or take photos and video.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Laman web yang anda lawati mungkin meminta lokasi anda.";
+diff --git a/firefox-ios/Client/my.lproj/InfoPlist.strings b/firefox-ios/Client/my.lproj/InfoPlist.strings
+index 222321a..d276cb0 100644
+--- a/firefox-ios/Client/my.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/my.lproj/InfoPlist.strings
+@@ -5,10 +5,10 @@
+ "New Tab" = "တပ်ဗ်အသစ်";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox can use your camera to scan QR codes or take photos and video.";
++"NSCameraUsageDescription" = "Autopsy can use your camera to scan QR codes or take photos and video.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox သည် သင်၏သိမ်းဆည်းထားသော စကားဝှက်များနှင့် ငွေပေးချေမှုနည်းလမ်းများကို အသုံးပြုရန်အတွက် Face ID လိုအပ်သည်။";
++"NSFaceIDUsageDescription" = "Autopsy သည် သင်၏သိမ်းဆည်းထားသော စကားဝှက်များနှင့် ငွေပေးချေမှုနည်းလမ်းများကို အသုံးပြုရန်အတွက် Face ID လိုအပ်သည်။";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "သင်သွားလည်သော ဝတ်ဆိုဒ်မှ သင့်တည်နေရာကို သိချင်ကောင်းသိမ်ချင်လိမ့်မည်";
+diff --git a/firefox-ios/Client/nb.lproj/InfoPlist.strings b/firefox-ios/Client/nb.lproj/InfoPlist.strings
+index 7a5d1c1..3951be1 100644
+--- a/firefox-ios/Client/nb.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/nb.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "Ny fane";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox kan bruke kameraet ditt til å skanne QR-koder eller ta bilder og videoer.";
++"NSCameraUsageDescription" = "Autopsy kan bruke kameraet ditt til å skanne QR-koder eller ta bilder og videoer.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox krever Face ID for å få tilgang til dine lagrede passord og betalingsmåter.";
++"NSFaceIDUsageDescription" = "Autopsy krever Face ID for å få tilgang til dine lagrede passord og betalingsmåter.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Nettsider du besøker kan be om din plassering.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox bruker mikrofonen din til å ta opp og laste opp lyd.";
++"NSMicrophoneUsageDescription" = "Autopsy bruker mikrofonen din til å ta opp og laste opp lyd.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Dette gjør det mulig å lagre bilder.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "Dette gjør at Firefox kan transkribere lyden din.";
++"NSSpeechRecognitionUsageDescription" = "Dette gjør at Autopsy kan transkribere lyden din.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "Skann QR-kode";
+diff --git a/firefox-ios/Client/ne-NP.lproj/InfoPlist.strings b/firefox-ios/Client/ne-NP.lproj/InfoPlist.strings
+index ee5d9e3..daba1fb 100644
+--- a/firefox-ios/Client/ne-NP.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/ne-NP.lproj/InfoPlist.strings
+@@ -5,13 +5,13 @@
+ "New Tab" = "नयाँ ट्याब";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox can use your camera to scan QR codes or take photos and video.";
++"NSCameraUsageDescription" = "Autopsy can use your camera to scan QR codes or take photos and video.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "तपाईंले भ्रमण गर्ने वेबसाइटहरूले तपाईंको स्थान अनुरोध गर्न सक्छन् ।";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox ले अडियो रेकर्ड गर्न र अडियो अपलोड गर्न तपाईंको माइक्रोफोन प्रयोग गर्छ।";
++"NSMicrophoneUsageDescription" = "Autopsy ले अडियो रेकर्ड गर्न र अडियो अपलोड गर्न तपाईंको माइक्रोफोन प्रयोग गर्छ।";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "यसले तपाईंलाई फोटोहरू सेभ गर्न दिन्छ ।";
+diff --git a/firefox-ios/Client/nl.lproj/InfoPlist.strings b/firefox-ios/Client/nl.lproj/InfoPlist.strings
+index 87c21d3..90c7ccd 100644
+--- a/firefox-ios/Client/nl.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/nl.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "Nieuw tabblad";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox kan uw camera gebruiken om QR-codes te scannen of foto’s en video te maken.";
++"NSCameraUsageDescription" = "Autopsy kan uw camera gebruiken om QR-codes te scannen of foto’s en video te maken.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox vereist Face ID om uw opgeslagen aanmeldingen en betalingsmethoden te benaderen.";
++"NSFaceIDUsageDescription" = "Autopsy vereist Face ID om uw opgeslagen aanmeldingen en betalingsmethoden te benaderen.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Websites die u bezoekt kunnen om uw locatie vragen.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox gebruikt uw microfoon om audio op te nemen en te uploaden.";
++"NSMicrophoneUsageDescription" = "Autopsy gebruikt uw microfoon om audio op te nemen en te uploaden.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Hiermee kunt u foto’s opslaan.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "Hiermee kan Firefox uw audio omzetten in tekst.";
++"NSSpeechRecognitionUsageDescription" = "Hiermee kan Autopsy uw audio omzetten in tekst.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "QR-code scannen";
+diff --git a/firefox-ios/Client/nn.lproj/InfoPlist.strings b/firefox-ios/Client/nn.lproj/InfoPlist.strings
+index a2d59f0..3ac3f33 100644
+--- a/firefox-ios/Client/nn.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/nn.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "Ny fane";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox kan bruke kameraet ditt til å skanne QR-kodar eller ta bilde og videoar.";
++"NSCameraUsageDescription" = "Autopsy kan bruke kameraet ditt til å skanne QR-kodar eller ta bilde og videoar.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox krev Face ID for å få tilgang til dei lagra passorda dine og betalingsmetodar.";
++"NSFaceIDUsageDescription" = "Autopsy krev Face ID for å få tilgang til dei lagra passorda dine og betalingsmetodar.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Nettsider du besøkjer kan be om plasseringa di.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox brukar mikrofonen din til å ta opp og laste opp lyd.";
++"NSMicrophoneUsageDescription" = "Autopsy brukar mikrofonen din til å ta opp og laste opp lyd.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Dette gjer det mogleg å lagre bilde.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "Dette gjer at Firefox kan transkribere lyden din.";
++"NSSpeechRecognitionUsageDescription" = "Dette gjer at Autopsy kan transkribere lyden din.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "Skann QR-kode";
+diff --git a/firefox-ios/Client/ny.lproj/InfoPlist.strings b/firefox-ios/Client/ny.lproj/InfoPlist.strings
+index ec2853e..634de44 100644
+--- a/firefox-ios/Client/ny.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/ny.lproj/InfoPlist.strings
+@@ -1,11 +1,11 @@
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox can use your camera to scan QR codes or take photos and video.";
++"NSCameraUsageDescription" = "Autopsy can use your camera to scan QR codes or take photos and video.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Websites you visit may request your location.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox uses your microphone to record and upload audio.";
++"NSMicrophoneUsageDescription" = "Autopsy uses your microphone to record and upload audio.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "This lets you save photos.";
+diff --git a/firefox-ios/Client/oc.lproj/InfoPlist.strings b/firefox-ios/Client/oc.lproj/InfoPlist.strings
+index 994b488..1654ae6 100644
+--- a/firefox-ios/Client/oc.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/oc.lproj/InfoPlist.strings
+@@ -5,7 +5,7 @@
+ "New Tab" = "Onglet novèl";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox can use your camera to scan QR codes or take photos and video.";
++"NSCameraUsageDescription" = "Autopsy can use your camera to scan QR codes or take photos and video.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Los sites que visitatz pòdon demandar ont sètz.";
+diff --git a/firefox-ios/Client/or.lproj/InfoPlist.strings b/firefox-ios/Client/or.lproj/InfoPlist.strings
+index 0ecbd4d..e7bc159 100644
+--- a/firefox-ios/Client/or.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/or.lproj/InfoPlist.strings
+@@ -5,7 +5,7 @@
+ "New Tab" = "ନୂତନ ଟ୍ୟାବ";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox can use your camera to scan QR codes or take photos and video.";
++"NSCameraUsageDescription" = "Autopsy can use your camera to scan QR codes or take photos and video.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "ଆପଣ ଦେଖୁଥିବା ୱେବସାଇଟସବୁ ଆପଣଙ୍କ ଅବସ୍ଥିତି ମାଗିପାରନ୍ତି ।";
+diff --git a/firefox-ios/Client/pa-IN.lproj/InfoPlist.strings b/firefox-ios/Client/pa-IN.lproj/InfoPlist.strings
+index c63d8ab..12cd79f 100644
+--- a/firefox-ios/Client/pa-IN.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/pa-IN.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "ਨਵੀਂ ਟੈਬ";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox ਤੁਹਾਡੇ ਕੈਮਰੇ ਨੂੰ QR ਕੋਡ ਸਕੈਨ ਕਰਨ ਜਾਂ ਫ਼ੋਟੋ ਅਤੇ ਵੀਡੀਓ ਲੈਣ ਲਈ ਵਰਤ ਸਕਦਾ ਹੈ।";
++"NSCameraUsageDescription" = "Autopsy ਤੁਹਾਡੇ ਕੈਮਰੇ ਨੂੰ QR ਕੋਡ ਸਕੈਨ ਕਰਨ ਜਾਂ ਫ਼ੋਟੋ ਅਤੇ ਵੀਡੀਓ ਲੈਣ ਲਈ ਵਰਤ ਸਕਦਾ ਹੈ।";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox ਨੂੰ ਤੁਹਾਡੇ ਸੰਭਾਲੇ ਹੋਏ ਪਾਸਵਰਡਾਂ ਅਤੇ ਭੁਗਤਾਨ ਢੰਗਾਂ ਦੀ ਵਰਤੋਂ ਕਰਨ ਲਈ Face ID ਚਾਹੀਦਾ ਹੈ।";
++"NSFaceIDUsageDescription" = "Autopsy ਨੂੰ ਤੁਹਾਡੇ ਸੰਭਾਲੇ ਹੋਏ ਪਾਸਵਰਡਾਂ ਅਤੇ ਭੁਗਤਾਨ ਢੰਗਾਂ ਦੀ ਵਰਤੋਂ ਕਰਨ ਲਈ Face ID ਚਾਹੀਦਾ ਹੈ।";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "ਤੁਸੀਂ ਜਿਹਨਾਂ ਵੈੱਬਸਾਈਟਾਂ ਉੱਤੇ ਜਾਉਗੇ, ਉਹ ਤੁਹਾਡੇ ਟਿਕਾਣੇ ਦੀ ਬੇਨਤੀ ਕਰ ਸਕਦੀਆਂ ਹਨ।";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox ਤੁਹਾਡੇ ਮਾਈਕਰੋਫ਼ੋਨ ਨੂੰ ਆਡੀਓ ਰਿਕਾਰਡ ਕਰਨ ਤੇ ਆਡੀਓ ਅੱਪਲੋਡ ਕਰਨ ਲਈ ਵਰਤਦਾ ਹੈ।";
++"NSMicrophoneUsageDescription" = "Autopsy ਤੁਹਾਡੇ ਮਾਈਕਰੋਫ਼ੋਨ ਨੂੰ ਆਡੀਓ ਰਿਕਾਰਡ ਕਰਨ ਤੇ ਆਡੀਓ ਅੱਪਲੋਡ ਕਰਨ ਲਈ ਵਰਤਦਾ ਹੈ।";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "ਇਹ ਤੁਹਾਨੂੰ ਫ਼ੋਟੋ ਸੰਭਾਲਣ ਦਿੰਦਾ ਹੈ।";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "ਇਹ Firefox ਨੂੰ ਤੁਹਾਡੀ ਆਡੀਓ ਨੂੰ ਟਰਾਂਸਕਰਾਈਬ ਕਰਨ ਦਿੰਦਾ ਹੈ।";
++"NSSpeechRecognitionUsageDescription" = "ਇਹ Autopsy ਨੂੰ ਤੁਹਾਡੀ ਆਡੀਓ ਨੂੰ ਟਰਾਂਸਕਰਾਈਬ ਕਰਨ ਦਿੰਦਾ ਹੈ।";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "QR ਕੋਡ ਸਕੈਨ ਕਰੋ";
+diff --git a/firefox-ios/Client/pl.lproj/InfoPlist.strings b/firefox-ios/Client/pl.lproj/InfoPlist.strings
+index 16b280b..600c101 100644
+--- a/firefox-ios/Client/pl.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/pl.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "Nowa karta";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox może używać aparatu do skanowania kodów QR lub robienia zdjęć i nagrywania filmów.";
++"NSCameraUsageDescription" = "Autopsy może używać aparatu do skanowania kodów QR lub robienia zdjęć i nagrywania filmów.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox wymaga Face ID, by uzyskać dostęp do zachowanych haseł i metod płatności.";
++"NSFaceIDUsageDescription" = "Autopsy wymaga Face ID, by uzyskać dostęp do zachowanych haseł i metod płatności.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Pozwoli to odwiedzanym stronom żądać informacji o położeniu.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox używa mikrofonu do nagrywania i przesyłania dźwięku.";
++"NSMicrophoneUsageDescription" = "Autopsy używa mikrofonu do nagrywania i przesyłania dźwięku.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Pozwoli to zachowywać zdjęcia.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "Firefox używa tego do zamieniania głosu na tekst.";
++"NSSpeechRecognitionUsageDescription" = "Autopsy używa tego do zamieniania głosu na tekst.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "Skanuj kod QR";
+diff --git a/firefox-ios/Client/pt-BR.lproj/InfoPlist.strings b/firefox-ios/Client/pt-BR.lproj/InfoPlist.strings
+index 1102071..c1ec44f 100644
+--- a/firefox-ios/Client/pt-BR.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/pt-BR.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "Nova aba";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "O Firefox pode usar sua câmera para capturar códigos QR ou tirar fotos e gravar vídeos.";
++"NSCameraUsageDescription" = "O Autopsy pode usar sua câmera para capturar códigos QR ou tirar fotos e gravar vídeos.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "O Firefox requer Face ID para acessar suas senhas e métodos de pagamento salvos.";
++"NSFaceIDUsageDescription" = "O Autopsy requer Face ID para acessar suas senhas e métodos de pagamento salvos.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Sites que você visita podem solicitar sua localização.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "O Firefox usa seu microfone para gravar e enviar áudio.";
++"NSMicrophoneUsageDescription" = "O Autopsy usa seu microfone para gravar e enviar áudio.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Permite salvar fotos.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "Isto permite que o Firefox transcreva seu áudio.";
++"NSSpeechRecognitionUsageDescription" = "Isto permite que o Autopsy transcreva seu áudio.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "Digitalizar código QR";
+diff --git a/firefox-ios/Client/pt-PT.lproj/InfoPlist.strings b/firefox-ios/Client/pt-PT.lproj/InfoPlist.strings
+index 3ba0790..0f6c298 100644
+--- a/firefox-ios/Client/pt-PT.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/pt-PT.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "Novo separador";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "O Firefox pode utilizar a sua câmara para digitalizar códigos QR ou tirar fotos e vídeos.";
++"NSCameraUsageDescription" = "O Autopsy pode utilizar a sua câmara para digitalizar códigos QR ou tirar fotos e vídeos.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "O Firefox requer o Face ID para aceder às suas palavras-passe e métodos de pagamento guardados.";
++"NSFaceIDUsageDescription" = "O Autopsy requer o Face ID para aceder às suas palavras-passe e métodos de pagamento guardados.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Os websites que visita poderão solicitar a sua localização.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "O Firefox permite-lhe usar o seu microfone para gravar e carregar áudio.";
++"NSMicrophoneUsageDescription" = "O Autopsy permite-lhe usar o seu microfone para gravar e carregar áudio.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Isto deixa-lhe guardar fotos.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "Isto permite que o Firefox transcreva o seu áudio.";
++"NSSpeechRecognitionUsageDescription" = "Isto permite que o Autopsy transcreva o seu áudio.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "Digitalizar código QR";
+diff --git a/firefox-ios/Client/rm.lproj/InfoPlist.strings b/firefox-ios/Client/rm.lproj/InfoPlist.strings
+index 09770e7..3a64740 100644
+--- a/firefox-ios/Client/rm.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/rm.lproj/InfoPlist.strings
+@@ -8,16 +8,16 @@
+ "New Tab" = "Nov tab";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox po utilisar tia camera per scannar codes QR u per far fotos e videos.";
++"NSCameraUsageDescription" = "Autopsy po utilisar tia camera per scannar codes QR u per far fotos e videos.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox pretenda Face ID per acceder a tes pleds-clav memorisads e tias metodas da pajament.";
++"NSFaceIDUsageDescription" = "Autopsy pretenda Face ID per acceder a tes pleds-clav memorisads e tias metodas da pajament.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Paginas d'internet che ti visitas dumondan eventualmain tia posiziun geografica.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox utilisescha tes microfon per registrar e transferir audio.";
++"NSMicrophoneUsageDescription" = "Autopsy utilisescha tes microfon per registrar e transferir audio.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Uschia pos ti memorisar fotografias.";
+diff --git a/firefox-ios/Client/ro.lproj/InfoPlist.strings b/firefox-ios/Client/ro.lproj/InfoPlist.strings
+index 07e8f2f..b0bbb72 100644
+--- a/firefox-ios/Client/ro.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/ro.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "Filă nouă";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox îți poate folosi camera pentru scanare de coduri QR și fotografii și videoclipuri.";
++"NSCameraUsageDescription" = "Autopsy îți poate folosi camera pentru scanare de coduri QR și fotografii și videoclipuri.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox are nevoie de Face ID pentru a-ți accesa parolele și metodele de plată salvate.";
++"NSFaceIDUsageDescription" = "Autopsy are nevoie de Face ID pentru a-ți accesa parolele și metodele de plată salvate.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Site-urile web pe care le vizitezi îți pot solicita locația.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox folosește microfonul pentru a înregistra și încărca audio.";
++"NSMicrophoneUsageDescription" = "Autopsy folosește microfonul pentru a înregistra și încărca audio.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Îți permite să salvezi fotografii.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "Permite Firefox să transcrie intrarea audio.";
++"NSSpeechRecognitionUsageDescription" = "Permite Autopsy să transcrie intrarea audio.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "Scanează codul QR";
+diff --git a/firefox-ios/Client/ru.lproj/InfoPlist.strings b/firefox-ios/Client/ru.lproj/InfoPlist.strings
+index b368a38..2d6418e 100644
+--- a/firefox-ios/Client/ru.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/ru.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "Новая вкладка";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox может использовать вашу камеру для сканирования QR-кодов или создания фото и видео.";
++"NSCameraUsageDescription" = "Autopsy может использовать вашу камеру для сканирования QR-кодов или создания фото и видео.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox требует Face ID для доступа к вашим сохранённым логинам и зашифрованным картам.";
++"NSFaceIDUsageDescription" = "Autopsy требует Face ID для доступа к вашим сохранённым логинам и зашифрованным картам.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Посещаемые вами веб-сайты могут запрашивать ваше местоположение.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox использует ваш микрофон для записи и выгрузки аудио.";
++"NSMicrophoneUsageDescription" = "Autopsy использует ваш микрофон для записи и выгрузки аудио.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Это позволит вам сохранять фотографии.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "Это позволяет Firefox переводить вашу речь в текст.";
++"NSSpeechRecognitionUsageDescription" = "Это позволяет Autopsy переводить вашу речь в текст.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "Сканировать QR-код";
+diff --git a/firefox-ios/Client/sat-Olck.lproj/InfoPlist.strings b/firefox-ios/Client/sat-Olck.lproj/InfoPlist.strings
+index b9d4d5e..8170e1d 100644
+--- a/firefox-ios/Client/sat-Olck.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/sat-Olck.lproj/InfoPlist.strings
+@@ -8,10 +8,10 @@
+ "New Tab" = "ᱱᱟᱶᱟ ᱴᱮᱵ";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox ᱟᱢᱟᱜ ᱠᱮᱢᱨᱟ QR ᱠᱳᱰ ᱥᱠᱮᱱ ᱞᱟᱹᱜᱤᱫ ᱟᱨ ᱵᱟᱝ ᱪᱤᱛᱟᱹᱨ ᱟᱨ ᱵᱷᱤᱰᱤᱭᱳ ᱦᱟᱛᱟᱣ ᱞᱟᱹᱜᱤᱫ ᱵᱮᱵᱷᱟᱨ ᱫᱟᱲᱮᱭᱟᱜᱼᱟᱭ ᱾";
++"NSCameraUsageDescription" = "Autopsy ᱟᱢᱟᱜ ᱠᱮᱢᱨᱟ QR ᱠᱳᱰ ᱥᱠᱮᱱ ᱞᱟᱹᱜᱤᱫ ᱟᱨ ᱵᱟᱝ ᱪᱤᱛᱟᱹᱨ ᱟᱨ ᱵᱷᱤᱰᱤᱭᱳ ᱦᱟᱛᱟᱣ ᱞᱟᱹᱜᱤᱫ ᱵᱮᱵᱷᱟᱨ ᱫᱟᱲᱮᱭᱟᱜᱼᱟᱭ ᱾";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "ᱟᱢᱟᱜ ᱥᱟᱧᱪᱟᱣ ᱨᱩᱠᱷᱭᱟᱹ ᱞᱳᱜᱤᱱ ᱨᱮ ᱵᱚᱞᱚᱱ ᱞᱟᱹᱜᱤᱱ Firefox ᱟᱢᱟᱜ ᱢᱮᱫᱦᱟᱸ ID ᱞᱟᱹᱠᱛᱤᱜ ᱠᱟᱱᱟᱭ ᱾";
++"NSFaceIDUsageDescription" = "ᱟᱢᱟᱜ ᱥᱟᱧᱪᱟᱣ ᱨᱩᱠᱷᱭᱟᱹ ᱞᱳᱜᱤᱱ ᱨᱮ ᱵᱚᱞᱚᱱ ᱞᱟᱹᱜᱤᱱ Autopsy ᱟᱢᱟᱜ ᱢᱮᱫᱦᱟᱸ ID ᱞᱟᱹᱠᱛᱤᱜ ᱠᱟᱱᱟᱭ ᱾";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "ᱦᱤᱨᱤᱟᱠᱟᱱ ᱣᱮᱵᱥᱟᱭᱤᱴ ᱟᱢᱟᱜ ᱡᱟᱭᱜᱟ ᱠᱚ ᱠᱷᱚᱡ ᱫᱟᱲᱮᱟᱜᱼᱟ᱾";
+diff --git a/firefox-ios/Client/scn.lproj/InfoPlist.strings b/firefox-ios/Client/scn.lproj/InfoPlist.strings
+index bb7bf61..761a7cf 100644
+--- a/firefox-ios/Client/scn.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/scn.lproj/InfoPlist.strings
+@@ -5,16 +5,16 @@
+ "New Tab" = "Nova scheda";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox can use your camera to scan QR codes or take photos and video.";
++"NSCameraUsageDescription" = "Autopsy can use your camera to scan QR codes or take photos and video.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox abbisogna dû Face ID p’accèdiri ê to chiavi e i furmi di pagamentu sarbati.";
++"NSFaceIDUsageDescription" = "Autopsy abbisogna dû Face ID p’accèdiri ê to chiavi e i furmi di pagamentu sarbati.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "I siti chi vìsiti ponnu addumannari a to pusizzioni.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox usa u to micròfunu pi riggistrari e carricari audiu.";
++"NSMicrophoneUsageDescription" = "Autopsy usa u to micròfunu pi riggistrari e carricari audiu.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Chistu ti pirmetti di sarbari i fotu.";
+diff --git a/firefox-ios/Client/ses.lproj/InfoPlist.strings b/firefox-ios/Client/ses.lproj/InfoPlist.strings
+index bae8704..67a5d43 100644
+--- a/firefox-ios/Client/ses.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/ses.lproj/InfoPlist.strings
+@@ -5,7 +5,7 @@
+ "New Tab" = "Kanji taaga";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox can use your camera to scan QR codes or take photos and video.";
++"NSCameraUsageDescription" = "Autopsy can use your camera to scan QR codes or take photos and video.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Interneti nungey kaŋ war g'i naaru ga hin ka war gorodogoo hãa.";
+diff --git a/firefox-ios/Client/si.lproj/InfoPlist.strings b/firefox-ios/Client/si.lproj/InfoPlist.strings
+index 3d34811..37ee082 100644
+--- a/firefox-ios/Client/si.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/si.lproj/InfoPlist.strings
+@@ -8,7 +8,7 @@
+ "New Tab" = "නව පටිත්ත";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox can use your camera to scan QR codes or take photos and video.";
++"NSCameraUsageDescription" = "Autopsy can use your camera to scan QR codes or take photos and video.";
+ 
+ /* Privacy - Face ID Usage Description */
+ "NSFaceIDUsageDescription" = "ෆයර්ෆොක්ස් සඳහා ඔබගේ සුරැකි පිවිසුම් හා සංකේතිත පත් වෙත ප්‍රවේශයට මුහුණේ හැඳු. වුවමනාය.";
+diff --git a/firefox-ios/Client/sk.lproj/InfoPlist.strings b/firefox-ios/Client/sk.lproj/InfoPlist.strings
+index c76c015..bc8d8cb 100644
+--- a/firefox-ios/Client/sk.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/sk.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "Nová karta";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox môže použiť váš fotoaparát na skenovanie QR kódov alebo na vytvorenie fotografií či videa.";
++"NSCameraUsageDescription" = "Autopsy môže použiť váš fotoaparát na skenovanie QR kódov alebo na vytvorenie fotografií či videa.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox vyžaduje Face ID na prístup k vašim uloženým heslám a spôsobom platby.";
++"NSFaceIDUsageDescription" = "Autopsy vyžaduje Face ID na prístup k vašim uloženým heslám a spôsobom platby.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Stránky, ktoré navštevujete, môžu žiadať prezradiť vašu polohu.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox používa váš mikrofón na nahrávanie zvuku.";
++"NSMicrophoneUsageDescription" = "Autopsy používa váš mikrofón na nahrávanie zvuku.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Toto vám umožňuje ukladať fotky.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "Toto umožňuje Firefoxu prepísať váš zvuk na text.";
++"NSSpeechRecognitionUsageDescription" = "Toto umožňuje Autopsyu prepísať váš zvuk na text.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "Skenovanie QR kódu";
+diff --git a/firefox-ios/Client/sl.lproj/InfoPlist.strings b/firefox-ios/Client/sl.lproj/InfoPlist.strings
+index 675de8e..22265bc 100644
+--- a/firefox-ios/Client/sl.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/sl.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "Nov zavihek";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox lahko z vašo kamero skenira kode QR, fotografira in snema.";
++"NSCameraUsageDescription" = "Autopsy lahko z vašo kamero skenira kode QR, fotografira in snema.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox za dostop do shranjenih gesel in plačilnih sredstev zahteva Face ID.";
++"NSFaceIDUsageDescription" = "Autopsy za dostop do shranjenih gesel in plačilnih sredstev zahteva Face ID.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Spletne strani lahko zahtevajo vašo lokacijo.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox uporablja vaš mikrofon za snemanje in nalaganje zvoka.";
++"NSMicrophoneUsageDescription" = "Autopsy uporablja vaš mikrofon za snemanje in nalaganje zvoka.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "To vam omogoča shranjevati fotografije.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "To Firefoxu omogoča pretvorbo posnetega govora v besedilo.";
++"NSSpeechRecognitionUsageDescription" = "To Autopsyu omogoča pretvorbo posnetega govora v besedilo.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "Skeniraj QR-kodo";
+diff --git a/firefox-ios/Client/sq.lproj/InfoPlist.strings b/firefox-ios/Client/sq.lproj/InfoPlist.strings
+index d43651a..2a9e6a3 100644
+--- a/firefox-ios/Client/sq.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/sq.lproj/InfoPlist.strings
+@@ -8,10 +8,10 @@
+ "New Tab" = "Skedë e Re";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox-i mund të përdorë kamerën tuaj për të skanuar kode QR, ose për të bërë foto dhe video.";
++"NSCameraUsageDescription" = "Autopsy-i mund të përdorë kamerën tuaj për të skanuar kode QR, ose për të bërë foto dhe video.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox-i lyp Face ID që të hyjë në fjalëkalimet dhe metoda pagesash tuajat të ruajtura.";
++"NSFaceIDUsageDescription" = "Autopsy-i lyp Face ID që të hyjë në fjalëkalimet dhe metoda pagesash tuajat të ruajtura.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Sajte që vizitoni mund të kërkojnë të njohin vendndodhjen tuaj.";
+@@ -23,7 +23,7 @@
+ "NSPhotoLibraryAddUsageDescription" = "Kjo ju lejon të ruani foto.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "Kjo e lejon Firefox-in të transkriptojë audion tuaj.";
++"NSSpeechRecognitionUsageDescription" = "Kjo e lejon Autopsy-in të transkriptojë audion tuaj.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "Skanonin Kodin QR";
+diff --git a/firefox-ios/Client/sr.lproj/InfoPlist.strings b/firefox-ios/Client/sr.lproj/InfoPlist.strings
+index b88db7e..007bfcf 100644
+--- a/firefox-ios/Client/sr.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/sr.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "Нови језичак";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox може користити вашу камеру за скенирање КР кодова, прављење фотографија и снимање видео записа.";
++"NSCameraUsageDescription" = "Autopsy може користити вашу камеру за скенирање КР кодова, прављење фотографија и снимање видео записа.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox захтева Face ID за приступ вашим сачуваним лозинкама и начинима плаћања.";
++"NSFaceIDUsageDescription" = "Autopsy захтева Face ID за приступ вашим сачуваним лозинкама и начинима плаћања.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Веб странице које посећујете могу захтевати вашу локацију.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox користи ваш микрофон за снимање и отпремање звука.";
++"NSMicrophoneUsageDescription" = "Autopsy користи ваш микрофон за снимање и отпремање звука.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Ово вам омогућава да сачувате фотографије.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "Ово омогућава Firefox-у да транскрибује ваш звук.";
++"NSSpeechRecognitionUsageDescription" = "Ово омогућава Autopsy-у да транскрибује ваш звук.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "Скенирај КР код";
+diff --git a/firefox-ios/Client/su.lproj/InfoPlist.strings b/firefox-ios/Client/su.lproj/InfoPlist.strings
+index a49dfb4..be0769d 100644
+--- a/firefox-ios/Client/su.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/su.lproj/InfoPlist.strings
+@@ -5,10 +5,10 @@
+ "New Tab" = "Tab Anyar";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox can use your camera to scan QR codes or take photos and video.";
++"NSCameraUsageDescription" = "Autopsy can use your camera to scan QR codes or take photos and video.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox butuh Face ID pikeun ngaksés sandi kedap nu disimpen jeung cara mayar.";
++"NSFaceIDUsageDescription" = "Autopsy butuh Face ID pikeun ngaksés sandi kedap nu disimpen jeung cara mayar.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Raramatloka nu disorang ku anjeun sigana ménta lokasi anjeun.";
+diff --git a/firefox-ios/Client/sv.lproj/InfoPlist.strings b/firefox-ios/Client/sv.lproj/InfoPlist.strings
+index 2124dc5..52bcc56 100644
+--- a/firefox-ios/Client/sv.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/sv.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "Ny flik";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox kan använda din kamera för att skanna QR-koder eller ta foton och video.";
++"NSCameraUsageDescription" = "Autopsy kan använda din kamera för att skanna QR-koder eller ta foton och video.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox kräver Face ID för att komma åt dina sparade lösenord och betalningsmetoder.";
++"NSFaceIDUsageDescription" = "Autopsy kräver Face ID för att komma åt dina sparade lösenord och betalningsmetoder.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Webbsidor du besöker kan be om din plats.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox använder din mikrofon för att spela in och ladda upp ljud.";
++"NSMicrophoneUsageDescription" = "Autopsy använder din mikrofon för att spela in och ladda upp ljud.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Detta gör det möjligt att spara bilder.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "Detta låter Firefox transkribera ditt ljud.";
++"NSSpeechRecognitionUsageDescription" = "Detta låter Autopsy transkribera ditt ljud.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "Skanna QR-kod";
+diff --git a/firefox-ios/Client/ta.lproj/InfoPlist.strings b/firefox-ios/Client/ta.lproj/InfoPlist.strings
+index b211751..f9d9578 100644
+--- a/firefox-ios/Client/ta.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/ta.lproj/InfoPlist.strings
+@@ -5,7 +5,7 @@
+ "New Tab" = "புதிய கீற்று";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox can use your camera to scan QR codes or take photos and video.";
++"NSCameraUsageDescription" = "Autopsy can use your camera to scan QR codes or take photos and video.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "வலைதள பக்கங்கள் உங்கள் இடத்தை கேட்கலாம்.";
+diff --git a/firefox-ios/Client/te.lproj/InfoPlist.strings b/firefox-ios/Client/te.lproj/InfoPlist.strings
+index 2bd5258..81c2620 100644
+--- a/firefox-ios/Client/te.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/te.lproj/InfoPlist.strings
+@@ -5,10 +5,10 @@
+ "New Tab" = "కొత్త ట్యాబు";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox can use your camera to scan QR codes or take photos and video.";
++"NSCameraUsageDescription" = "Autopsy can use your camera to scan QR codes or take photos and video.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "మీరు భద్రపరచిన సంకేతపదాలను, చెల్లింపు పద్ధతులను చూడడానికి Firefoxకి ఫేస్ ID అవసరం.";
++"NSFaceIDUsageDescription" = "మీరు భద్రపరచిన సంకేతపదాలను, చెల్లింపు పద్ధతులను చూడడానికి Autopsyకి ఫేస్ ID అవసరం.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "మీరు సందర్శించే వెబ్ సైట్లు మీ స్థానాన్ని అభ్యర్థించవచ్చు.";
+diff --git a/firefox-ios/Client/tg.lproj/InfoPlist.strings b/firefox-ios/Client/tg.lproj/InfoPlist.strings
+index d4f2b64..d19c34f 100644
+--- a/firefox-ios/Client/tg.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/tg.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "Варақаи нав";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Браузери «Firefox» барои тасвирбардорӣ кардани рамзҳои «QR», гирифтани акс ва видео метавонад аз камераи шумо истифода барад.";
++"NSCameraUsageDescription" = "Браузери «Autopsy» барои тасвирбардорӣ кардани рамзҳои «QR», гирифтани акс ва видео метавонад аз камераи шумо истифода барад.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Браузери «Firefox» барои пайдо кардани дастрасӣ ба ниҳонвожаҳои нигоҳдошташуда ва тарзҳои пардохт, низоми «Face ID»-ро талаб мекунад.";
++"NSFaceIDUsageDescription" = "Браузери «Autopsy» барои пайдо кардани дастрасӣ ба ниҳонвожаҳои нигоҳдошташуда ва тарзҳои пардохт, низоми «Face ID»-ро талаб мекунад.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Сомонаҳое, ки шумо тамошо мекунед, метавонанд ҷойгиршавии шуморо талаб кунанд.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Браузери «Firefox» барои сабт ва бор кардани аудио микрофони шуморо истифода мебарад.";
++"NSMicrophoneUsageDescription" = "Браузери «Autopsy» барои сабт ва бор кардани аудио микрофони шуморо истифода мебарад.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Ин ба шумо барои нигоҳдории аксҳо имкон медиҳад.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "Ин ба браузери «Firefox» имкон медиҳад, то тавонад овози шуморо ба матн табдил диҳад.";
++"NSSpeechRecognitionUsageDescription" = "Ин ба браузери «Autopsy» имкон медиҳад, то тавонад овози шуморо ба матн табдил диҳад.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "Рамзи QR-ро аксбардорӣ намоед";
+diff --git a/firefox-ios/Client/th.lproj/InfoPlist.strings b/firefox-ios/Client/th.lproj/InfoPlist.strings
+index aef5cec..c7875b3 100644
+--- a/firefox-ios/Client/th.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/th.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "แท็บใหม่";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox สามารถใช้กล้องของคุณเพื่อสแกนคิวอาร์โค้ด หรือถ่ายภาพและวิดีโอได้";
++"NSCameraUsageDescription" = "Autopsy สามารถใช้กล้องของคุณเพื่อสแกนคิวอาร์โค้ด หรือถ่ายภาพและวิดีโอได้";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox ต้องใช้ Face ID เพื่อเข้าถึงการเข้าสู่ระบบและวิธีการชำระเงินที่คุณบันทึกไว้";
++"NSFaceIDUsageDescription" = "Autopsy ต้องใช้ Face ID เพื่อเข้าถึงการเข้าสู่ระบบและวิธีการชำระเงินที่คุณบันทึกไว้";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "เว็บไซต์ที่คุณเยี่ยมชมอาจขอตำแหน่งที่ตั้งของคุณ";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox ใช้ไมโครโฟนของคุณเพื่อบันทึกและอัปโหลดเสียง";
++"NSMicrophoneUsageDescription" = "Autopsy ใช้ไมโครโฟนของคุณเพื่อบันทึกและอัปโหลดเสียง";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "สิ่งนี้ช่วยให้คุณบันทึกรูปถ่าย";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "คุณสมบัตินี้ช่วยให้ Firefox ถอดเสียงของคุณ";
++"NSSpeechRecognitionUsageDescription" = "คุณสมบัตินี้ช่วยให้ Autopsy ถอดเสียงของคุณ";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "สแกนคิวอาร์โค้ด";
+diff --git a/firefox-ios/Client/tr.lproj/InfoPlist.strings b/firefox-ios/Client/tr.lproj/InfoPlist.strings
+index c9faddc..706b7ea 100644
+--- a/firefox-ios/Client/tr.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/tr.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "Yeni sekme";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox, QR kodlarını taramak, fotoğraf ve video çekmek için kameranızı kullanabilir.";
++"NSCameraUsageDescription" = "Autopsy, QR kodlarını taramak, fotoğraf ve video çekmek için kameranızı kullanabilir.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox, kayıtlı parolalarınıza ve ödeme yöntemlerinize erişmek için Face ID’ye ihtiyaç duyar.";
++"NSFaceIDUsageDescription" = "Autopsy, kayıtlı parolalarınıza ve ödeme yöntemlerinize erişmek için Face ID’ye ihtiyaç duyar.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Ziyaret ettiğiniz web siteleri konumunuzu isteyebilir.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox, ses kaydetmek ve yüklemek için mikrofonunuzu kullanır.";
++"NSMicrophoneUsageDescription" = "Autopsy, ses kaydetmek ve yüklemek için mikrofonunuzu kullanır.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Fotoğraf kaydetmenize olanak sağlar.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "Firefox’un sesinizi metne dönüştürmesini sağlar.";
++"NSSpeechRecognitionUsageDescription" = "Autopsy’un sesinizi metne dönüştürmesini sağlar.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "QR kodu tara";
+diff --git a/firefox-ios/Client/tt.lproj/InfoPlist.strings b/firefox-ios/Client/tt.lproj/InfoPlist.strings
+index c8c44f3..0ef487a 100644
+--- a/firefox-ios/Client/tt.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/tt.lproj/InfoPlist.strings
+@@ -8,16 +8,16 @@
+ "New Tab" = "Яңа таб";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox can use your camera to scan QR codes or take photos and video.";
++"NSCameraUsageDescription" = "Autopsy can use your camera to scan QR codes or take photos and video.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Сакланган серсүзләрегезгә һәм түләү ысулларыгызга ирешү өчен Firefox Face ID таләп итә.";
++"NSFaceIDUsageDescription" = "Сакланган серсүзләрегезгә һәм түләү ысулларыгызга ирешү өчен Autopsy Face ID таләп итә.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Зиярат ителгән вебсайтлар урнашуыгызны сорый ала.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox uses your microphone to record and upload audio.";
++"NSMicrophoneUsageDescription" = "Autopsy uses your microphone to record and upload audio.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Фотоларны саклау өчен сез моны куллана аласыз.";
+diff --git a/firefox-ios/Client/tzm.lproj/InfoPlist.strings b/firefox-ios/Client/tzm.lproj/InfoPlist.strings
+index ec2853e..634de44 100644
+--- a/firefox-ios/Client/tzm.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/tzm.lproj/InfoPlist.strings
+@@ -1,11 +1,11 @@
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox can use your camera to scan QR codes or take photos and video.";
++"NSCameraUsageDescription" = "Autopsy can use your camera to scan QR codes or take photos and video.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Websites you visit may request your location.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox uses your microphone to record and upload audio.";
++"NSMicrophoneUsageDescription" = "Autopsy uses your microphone to record and upload audio.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "This lets you save photos.";
+diff --git a/firefox-ios/Client/ug.lproj/InfoPlist.strings b/firefox-ios/Client/ug.lproj/InfoPlist.strings
+index bf8ebaa..c0ead81 100644
+--- a/firefox-ios/Client/ug.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/ug.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "يېڭى بەتكۈچ";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox كامېرا ئارقىلىق QR كودىنى تارايدۇ ھەمدە سۈرەت تارتىپ ۋە سىنغا ئالىدۇ.";
++"NSCameraUsageDescription" = "Autopsy كامېرا ئارقىلىق QR كودىنى تارايدۇ ھەمدە سۈرەت تارتىپ ۋە سىنغا ئالىدۇ.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox ساقلانغان ئىم ۋە پۇل تۆلەش ئۇسۇلىڭىزنى زىيارەت قىلىش ئۈچۈن چىراي كىملىكىنى تەلەپ قىلىدۇ.";
++"NSFaceIDUsageDescription" = "Autopsy ساقلانغان ئىم ۋە پۇل تۆلەش ئۇسۇلىڭىزنى زىيارەت قىلىش ئۈچۈن چىراي كىملىكىنى تەلەپ قىلىدۇ.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "سىز زىيارەت قىلغان تور بېكەتلەر ئورنىڭىزنى تەلەپ قىلىشى مۇمكىن.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox مىكروفونىڭىزنى ئىشلىتىپ ئۈنگە ئالىدۇ ۋە يۈكلەيدۇ.";
++"NSMicrophoneUsageDescription" = "Autopsy مىكروفونىڭىزنى ئىشلىتىپ ئۈنگە ئالىدۇ ۋە يۈكلەيدۇ.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "بۇ ئارقىلىق سۈرەتلەرنى ساقلىغىلى بولىدۇ.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "بۇ Firefox نىڭ ئاۋازىڭىزنى تېكىستكە ئايلاندۇرۇشىغا يول قويىدۇ.";
++"NSSpeechRecognitionUsageDescription" = "بۇ Autopsy نىڭ ئاۋازىڭىزنى تېكىستكە ئايلاندۇرۇشىغا يول قويىدۇ.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "QR كودىنى تارا";
+diff --git a/firefox-ios/Client/uk.lproj/InfoPlist.strings b/firefox-ios/Client/uk.lproj/InfoPlist.strings
+index cfbb004..1ca23f5 100644
+--- a/firefox-ios/Client/uk.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/uk.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "Нова вкладка";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox може використовувати вашу камеру для сканування QR-кодів або зйомки фотографій і відео.";
++"NSCameraUsageDescription" = "Autopsy може використовувати вашу камеру для сканування QR-кодів або зйомки фотографій і відео.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox потребує Face ID для доступу до ваших збережених паролів та способів оплати.";
++"NSFaceIDUsageDescription" = "Autopsy потребує Face ID для доступу до ваших збережених паролів та способів оплати.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Відвідувані вами сайти можуть запитувати ваше розташування.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox використовує ваш мікрофон для запису та вивантаження аудіо.";
++"NSMicrophoneUsageDescription" = "Autopsy використовує ваш мікрофон для запису та вивантаження аудіо.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Це дозволяє вам зберігати фотографії.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "Це дозволяє Firefox транскрибувати ваше аудіо.";
++"NSSpeechRecognitionUsageDescription" = "Це дозволяє Autopsy транскрибувати ваше аудіо.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "Сканувати QR-код";
+diff --git a/firefox-ios/Client/ur.lproj/InfoPlist.strings b/firefox-ios/Client/ur.lproj/InfoPlist.strings
+index 8caa2eb..385dbc2 100644
+--- a/firefox-ios/Client/ur.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/ur.lproj/InfoPlist.strings
+@@ -5,7 +5,7 @@
+ "New Tab" = "نیا ٹیب";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox can use your camera to scan QR codes or take photos and video.";
++"NSCameraUsageDescription" = "Autopsy can use your camera to scan QR codes or take photos and video.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "جن ویب سائٹ کا آُپ دورہ کریں شاید وہ آُپ سے محل وقوع کی درخواست کر سکتی ہیں۔";
+diff --git a/firefox-ios/Client/uz.lproj/InfoPlist.strings b/firefox-ios/Client/uz.lproj/InfoPlist.strings
+index 4087b31..63f2a7d 100644
+--- a/firefox-ios/Client/uz.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/uz.lproj/InfoPlist.strings
+@@ -5,7 +5,7 @@
+ "New Tab" = "Yangi ichki oyna";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox can use your camera to scan QR codes or take photos and video.";
++"NSCameraUsageDescription" = "Autopsy can use your camera to scan QR codes or take photos and video.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Ziyaret ettiğiniz web siteleri konumunuzu isteyebilir.";
+diff --git a/firefox-ios/Client/vi.lproj/InfoPlist.strings b/firefox-ios/Client/vi.lproj/InfoPlist.strings
+index 5942268..ae7f732 100644
+--- a/firefox-ios/Client/vi.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/vi.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "Thẻ mới";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox có thể sử dụng máy ảnh của bạn để quét mã QR hoặc chụp hình và quay video.";
++"NSCameraUsageDescription" = "Autopsy có thể sử dụng máy ảnh của bạn để quét mã QR hoặc chụp hình và quay video.";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox yêu cầu Face ID để truy cập vào mật khẩu và phương thức thanh toán đã lưu của bạn.";
++"NSFaceIDUsageDescription" = "Autopsy yêu cầu Face ID để truy cập vào mật khẩu và phương thức thanh toán đã lưu của bạn.";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "Trang web bạn truy cập có thể yêu cầu vị trí của bạn.";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox sử dụng micrô của bạn để ghi và tải lên âm thanh.";
++"NSMicrophoneUsageDescription" = "Autopsy sử dụng micrô của bạn để ghi và tải lên âm thanh.";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "Điều này cho phép bạn lưu ảnh.";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "Điều này cho phép Firefox phiên âm âm thanh của bạn.";
++"NSSpeechRecognitionUsageDescription" = "Điều này cho phép Autopsy phiên âm âm thanh của bạn.";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "Quét mã QR";
+diff --git a/firefox-ios/Client/zh-CN.lproj/InfoPlist.strings b/firefox-ios/Client/zh-CN.lproj/InfoPlist.strings
+index b838f1a..b23a448 100644
+--- a/firefox-ios/Client/zh-CN.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/zh-CN.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "新建标签页";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox 可以使用相机来扫码，或拍摄照片和视频。";
++"NSCameraUsageDescription" = "Autopsy 可以使用相机来扫码，或拍摄照片和视频。";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox 需进行面容 ID 验证才能访问保存的密码和付款方式。";
++"NSFaceIDUsageDescription" = "Autopsy 需进行面容 ID 验证才能访问保存的密码和付款方式。";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "您访问的网站可能会请求您的地理位置。";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox 需要使用您的麦克风来录制并上传音频。";
++"NSMicrophoneUsageDescription" = "Autopsy 需要使用您的麦克风来录制并上传音频。";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "让您可以保存照片。";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "这可让 Firefox 转录您的音频。";
++"NSSpeechRecognitionUsageDescription" = "这可让 Autopsy 转录您的音频。";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "扫描二维码";
+diff --git a/firefox-ios/Client/zh-TW.lproj/InfoPlist.strings b/firefox-ios/Client/zh-TW.lproj/InfoPlist.strings
+index 641ea6d..e10e3ab 100644
+--- a/firefox-ios/Client/zh-TW.lproj/InfoPlist.strings
++++ b/firefox-ios/Client/zh-TW.lproj/InfoPlist.strings
+@@ -8,22 +8,22 @@
+ "New Tab" = "新分頁";
+ 
+ /* Privacy - Camera Usage Description */
+-"NSCameraUsageDescription" = "Firefox 可使用您的攝影機掃描 QR Code 或拍照、錄影。";
++"NSCameraUsageDescription" = "Autopsy 可使用您的攝影機掃描 QR Code 或拍照、錄影。";
+ 
+ /* Privacy - Face ID Usage Description */
+-"NSFaceIDUsageDescription" = "Firefox 需要進行 Face ID 才能存取您儲存的密碼與付款方式資訊。";
++"NSFaceIDUsageDescription" = "Autopsy 需要進行 Face ID 才能存取您儲存的密碼與付款方式資訊。";
+ 
+ /* Privacy - Location When In Use Usage Description */
+ "NSLocationWhenInUseUsageDescription" = "您造訪的網站可能會詢問您的所在位置。";
+ 
+ /* Privacy - Microphone Usage Description */
+-"NSMicrophoneUsageDescription" = "Firefox 可使用您的麥克風為網站錄音上傳。";
++"NSMicrophoneUsageDescription" = "Autopsy 可使用您的麥克風為網站錄音上傳。";
+ 
+ /* Privacy - Photo Library Additions Usage Description */
+ "NSPhotoLibraryAddUsageDescription" = "讓您可儲存相片。";
+ 
+ /* Privacy - Speech Recognition Usage Description */
+-"NSSpeechRecognitionUsageDescription" = "此權限讓 Firefox 能轉錄您的聲音。";
++"NSSpeechRecognitionUsageDescription" = "此權限讓 Autopsy 能轉錄您的聲音。";
+ 
+ /* (No Comment) */
+ "Scan QR Code" = "掃描 QR Code";
+diff --git a/firefox-ios/Providers/Profile.swift b/firefox-ios/Providers/Profile.swift
+index e322abb..c28f03f 100644
+--- a/firefox-ios/Providers/Profile.swift
++++ b/firefox-ios/Providers/Profile.swift
+@@ -74,9 +74,7 @@ struct ProfileFileAccessor: FileAccessor, Sendable {
+         // Bug 1147262: First option is for device, second is for simulator.
+         var rootPath: String
+         let sharedContainerIdentifier = AppInfo.sharedContainerIdentifier
+-        if let url = FileManager.default.containerURL(
+-            forSecurityApplicationGroupIdentifier: sharedContainerIdentifier
+-        ) {
++        if let url = AppInfo.containerURL(forGroup: sharedContainerIdentifier) {
+             rootPath = url.path
+         } else {
+             rootPath = NSSearchPathForDirectoriesInDomains(.documentDirectory, .userDomainMask, true)[0]
+diff --git a/firefox-ios/RustFxA/RustFirefoxAccounts.swift b/firefox-ios/RustFxA/RustFirefoxAccounts.swift
+index 974fe44..75d6bc4 100644
+--- a/firefox-ios/RustFxA/RustFirefoxAccounts.swift
++++ b/firefox-ios/RustFxA/RustFirefoxAccounts.swift
+@@ -230,15 +230,12 @@ public final class RustFirefoxAccounts: @unchecked Sendable {
+             deviceType: type,
+             capabilities: capabilities
+         )
+-        guard let accessGroupPrefix = Bundle.main.object(forInfoDictionaryKey: "MozDevelopmentTeam") as? String else {
+-            fatalError("Missing or invalid 'MozDevelopmentTeam' key in Info.plist")
+-        }
+-        let accessGroupIdentifier = AppInfo.keychainAccessGroupWithPrefix(accessGroupPrefix)
+         return FxAccountManager(
+             config: config,
+             deviceConfig: deviceConfig,
+             applicationScopes: [OAuthScope.profile, OAuthScope.oldSync, OAuthScope.session],
+-            keychainAccessGroup: accessGroupIdentifier
++            // Autopsy: the app's own keychain group, see RustKeychain
++            keychainAccessGroup: nil
+         )
+     }
+ 
+diff --git a/firefox-ios/Shared/Strings.swift b/firefox-ios/Shared/Strings.swift
+index 1b46967..8a831b1 100644
+--- a/firefox-ios/Shared/Strings.swift
++++ b/firefox-ios/Shared/Strings.swift
+@@ -34,11 +34,27 @@ private func MZLocalizedString(
+     value: String?,
+     comment: StaticString
+ ) -> String {
+-    return String(localized: key,
+-                  defaultValue: String.LocalizationValue(value ?? ""),
+-                  table: tableName,
+-                  bundle: Strings.bundle,
+-                  comment: comment)
++    let text = String(localized: key,
++                      defaultValue: String.LocalizationValue(value ?? ""),
++                      table: tableName,
++                      bundle: Strings.bundle,
++                      comment: comment)
++    return withOwnName(text, key: "\(key)")
++}
++
++/// Autopsy: this app is made from the Firefox source, but it isn't Firefox and may not use its name. Every text of the
++/// app passes through here, in every language. Texts about Mozilla's sync service and about Firefox on a computer keep
++/// the name, because there they do mean Firefox.
++private func withOwnName(_ text: String, key: String) -> String {
++    let aboutFirefox = ["fxa.", "FxA", "SentTab.", "HistoryPanel.EmptySyncedTabsState."]
++    if aboutFirefox.contains(where: { key.hasPrefix($0) }) { return text }
++    // Arabic writes the name in Arabic letters, and joins short words such as "to" and "in" to it.
++    let names = [
++        ("لفايرفوكس", "لـ Autopsy"), ("بفايرفوكس", "بـ Autopsy"), ("فايرفوكس", "Autopsy"),
++        ("لفَيَرفُكس", "لـ Autopsy"), ("بفَيَرفُكس", "بـ Autopsy"), ("فَيَرفُكس", "Autopsy"),
++        ("Firefox", "Autopsy")
++    ]
++    return names.reduce(text) { $0.replacingOccurrences(of: $1.0, with: $1.1) }
+ }
+ 
+ // This file contains all strings for Firefox iOS.
+diff --git a/firefox-ios/Storage/RustKeychain.swift b/firefox-ios/Storage/RustKeychain.swift
+index 1674751..31df4ea 100644
+--- a/firefox-ios/Storage/RustKeychain.swift
++++ b/firefox-ios/Storage/RustKeychain.swift
+@@ -78,13 +78,9 @@ public final class RustKeychain: KeychainProtocol {
+     public let creditCardCanaryPhrase = "a string for checking validity of the key"
+ 
+     public static var sharedClientAppContainerKeychain: KeychainProtocol {
+-        let baseBundleIdentifier = AppInfo.baseBundleIdentifier
+-
+-        guard let accessGroupPrefix = Bundle.main.object(forInfoDictionaryKey: "MozDevelopmentTeam") as? String else {
+-            return RustKeychain(serviceName: baseBundleIdentifier)
+-        }
+-        return RustKeychain(serviceName: baseBundleIdentifier,
+-                            accessGroup: AppInfo.keychainAccessGroupWithPrefix(accessGroupPrefix))
++        // Autopsy: no access group. A group belongs to the team that signs the app, which is not known when the
++        // app is sideloaded, and asking for another team's group makes every keychain call fail.
++        return RustKeychain(serviceName: AppInfo.baseBundleIdentifier)
+     }
+ 
+     public init(serviceName: String,
+diff --git a/firefox-ios/nimbus-features/toolbarRefactorFeature.yaml b/firefox-ios/nimbus-features/toolbarRefactorFeature.yaml
+index f6231a5..c03923d 100644
+--- a/firefox-ios/nimbus-features/toolbarRefactorFeature.yaml
++++ b/firefox-ios/nimbus-features/toolbarRefactorFeature.yaml
+@@ -25,7 +25,7 @@ features:
+           Shows the search term instead of the URL in the address bar when the
+           current page is a search results page of the default search engine.
+         type: Boolean
+-        default: false
++        default: true
+ 
+     defaults:
+       - channel: beta

@@ -1,0 +1,139 @@
+namespace autopsy
+
+test "summary: a stream arrives whole, however it is cut" {
+    let all = "data: {\"a\":\"\u{627}\u{644}\"}\r\n\r\n: ping\n\ndata: {\"b\":1}\n\ndata: [DONE]\n\n"
+    let bytes: [u8] = all
+    for step in 1..9u64 {
+        let l = Lines {}
+        let got: Vec<str> = []
+        let at: u64 = 0
+        while at < bytes.len() {
+            let to = std.num.min(at + step, bytes.len())
+            got.append_cloned(l.feed(bytes[at..to]))
+            at = to
+        }
+        assert got == ["{\"a\":\"\u{627}\u{644}\"}", "{\"b\":1}"]
+    }
+}
+
+test "summary: thinking stays out of the answer" {
+    let v = Voice {}
+    let out: str = ""
+    for p in ["\n", "<th", "ink>", "let me see", " 2 < 3 </thi", "nk>\n\n", "The answer", " is <b>"] { out.push(v.speak(p)) }
+    assert out == "\n\nThe answer is <b>"
+    let plain = Voice {}
+    let said: str = ""
+    for p in ["<", "p", "> fine"] { said.push(plain.speak(p)) }
+    assert said == "<p> fine"
+}
+
+test "summary: the words worth looking for" {
+    assert key_words("What is the 46th president of USA?") == ["46th", "president", "usa"]
+    assert key_words("\u{645}\u{627} \u{647}\u{64a} \u{627}\u{644}\u{642}\u{627}\u{647}\u{631}\u{629}\u{61f}") == ["\u{642}\u{627}\u{647}\u{631}\u{629}"]
+}
+
+test "summary: passages keep their order and their limit" {
+    let lines: Vec<str> = []
+    for i in 0..60u64 { lines.push("Line $i talks at some length about something ordinary and dull.") }
+    lines[30] = "Line 30 says that the president was born in the year 1942, at last."
+    lines[50] = "Line 50 mentions the president and his birthday once more, in passing."
+    let p = passages(std.text.join(lines, "\n"), ["president", "born"], 400)
+    assert p.len() <= 404
+    let a = p.find("Line 30")?
+    let b = p.find("Line 50")?
+    assert p.find("Line 0 ")? < a && a < b
+    assert passages("short", ["x"], 400) == "short"
+    assert passages(std.text.join(["\u{627}\u{644}\u{642}\u{627}\u{647}\u{631}\u{629} \u{639}\u{627}\u{635}\u{645}\u{629} \u{645}\u{635}\u{631} \u{648}\u{623}\u{643}\u{628}\u{631} \u{645}\u{62f}\u{646}\u{647}\u{627}", "x"], "\n"), ["\u{645}\u{635}\u{631}"], 30).len() <= 33
+}
+
+test "summary: directions and languages" {
+    assert right_to_left("\u{645}\u{635}\u{631}") && right_to_left("123 \u{645}\u{635}\u{631} abc") && !right_to_left("abc \u{645}\u{635}\u{631}") && !right_to_left("123") && !right_to_left("\u{65e5}\u{672c}")
+    assert answer_language("\u{645}\u{646} \u{647}\u{648}") == "Arabic"
+    assert answer_language("\u{686}\u{631}\u{627}") == "the language of the question"
+    assert answer_language("\u{5e9}\u{5dc}\u{5d5}\u{5dd}") == "Hebrew"
+}
+
+test "summary: the llama.cpp model list" {
+    let v = std.json.Value.parse(r#"{"data":[{"id":"a/b:Q4","status":{"value":"unloaded","failed":true,"exit_code":1},"context_length":4096,"meta":{"n_ctx_train":131072}},{"id":"c","status":{"value":"sleeping"}},{"id":"fixed","meta":{"n_ctx":8192}},{"id":"voice","architecture":{"output_modalities":["audio"]}},{"nothing":1}]}"#)?
+    let m = autopsy.llama.read_models(v)
+    assert m.len() == 3
+    assert m[0].id == "a/b:Q4" && m[0].state == "unloaded" && m[0].failed && m[0].exit_code == "1" && m[0].context == 4096
+    assert m[1].is_up() && m[1].context == 0
+    assert m[2].is_up()
+}
+
+test "summary: chat requests are valid JSON whatever people type" {
+    let turns: Vec<Turn> = [Turn { role: "system", text: "s" }, Turn { role: "user", text: "quote \" slash \\ line\n \u{645} \u{1f600} </script>" }]
+    let v = std.json.Value.parse(autopsy.llama.chat_body("m\"x", turns, 100))?
+    assert read(v, "model") == "m\"x"
+    assert dig(v, "messages/1/content") is .Some(c) && (c.as_str() ?? "") == turns[1].text
+    assert read(v, "max_tokens") == "100"
+    assert dig(v, "n_ctx") is .None
+    let g = std.json.Value.parse(autopsy.gemini.body([turns[0].clone(), turns[1].clone(), Turn { role: "assistant", text: "a" }, turns[1].clone()]))?
+    assert read(g, "contents/1/role") == "model"
+    assert read(g, "systemInstruction/parts/0/text") == "s"
+}
+
+test "summary: Gemini's list shows only models that write" {
+    let v = std.json.Value.parse(r#"{"models":[{"name":"models/gemini-9-flash","displayName":"Gemini 9 Flash","inputTokenLimit":1048576,"supportedGenerationMethods":["generateContent","countTokens"]},{"name":"models/gemini-9-flash-image","supportedGenerationMethods":["generateContent"]},{"name":"models/gemini-embedding-2","supportedGenerationMethods":["embedContent"]},{"name":"models/veo-9","supportedGenerationMethods":["predictLongRunning"]}]}"#)?
+    let m = autopsy.gemini.read_models(v)
+    assert m.len() == 1 && m[0].id == "gemini-9-flash" && m[0].label == "Gemini 9 Flash" && m[0].context == 1048576
+    assert autopsy.gemini.complaint(400, std.bytes.of_str(r#"{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT"}}"#)).contains("does not accept")
+    assert autopsy.gemini.complaint(429, std.bytes.of_str("")).contains("limit")
+}
+
+test "summary: settings survive being written and read" {
+    let ai = Ai { maker: .Llama, auto: false, llama_url: "http://10.0.0.5:8080", llama_key: "k=1", llama_model: "org/model:Q4 K", gemini_key: "AIza", gemini_model: "gemini-9-flash" }
+    for start in [autopsy.config.template(), autopsy.config.template().replace("\n", "\r\n"), "port = 9000\nsummary = nonsense\n# mine\n", ""] {
+        let text = autopsy.config.with_values(start, autopsy.config.ai_lines(ai))
+        let back = autopsy.config.parse(text)
+        assert back.settings.ai == ai
+        assert back.problems.is_empty()
+        assert autopsy.config.with_values(text, autopsy.config.ai_lines(ai)) == text
+        assert text.contains("\r\n") == start.contains("\r\n")
+    }
+    let kept = autopsy.config.with_values("port = 9000\n# mine\n", autopsy.config.ai_lines(ai))
+    assert autopsy.config.parse(kept).settings.port == 9000 && kept.contains("# mine")
+    let sly = autopsy.config.with_values("", [("llama_model", "x\nlisten = 0.0.0.0")])
+    assert autopsy.config.parse(sly).settings.listen == "127.0.0.1"
+}
+
+test "summary: addresses people type" {
+    for (typed, clean) in [("192.168.1.20:8080", "http://192.168.1.20:8080"), (" http://pc.local:8080/ ", "http://pc.local:8080"), ("https://x.ts.net/v1/", "https://x.ts.net"), ("localhost:8080", "http://localhost:8080")] {
+        assert (autopsy.config.clean_address(typed) ?? "none") == clean
+    }
+    for bad in ["", "ftp://x", "http://", "http://a b", "http://u:p@h", "javascript:alert(1)"] { assert autopsy.config.clean_address(bad) is .None }
+    assert autopsy.config.model_name("models/gemini-9-flash") == "gemini-9-flash"
+    assert autopsy.config.model_name("../../x?key=1") == "....xkey1"
+}
+
+test "summary: keys stay with their address" {
+    let old = Ai { maker: .Llama, llama_url: "http://10.0.0.5:8080", llama_key: "secret", gemini_key: "g" }
+    let same = autopsy.server.ai_from("maker=llama.cpp&llama_url=http%3A%2F%2F10.0.0.5%3A8080&llama_key=&gemini_key=", old)
+    assert same.llama_key == "secret" && same.gemini_key == "g"
+    let moved = autopsy.server.ai_from("maker=llama.cpp&llama_url=http%3A%2F%2Fevil.example&llama_key=", old)
+    assert moved.llama_key.is_empty()
+    assert autopsy.server.ai_from("maker=gemini&gemini_forget=1&llama_url=10.0.0.5:8080", old).gemini_key.is_empty()
+    assert autopsy.server.is_home_host("127.0.0.1:8866") && autopsy.server.is_home_host("localhost:8866") && autopsy.server.is_home_host("[::1]:8866") && !autopsy.server.is_home_host("evil.example:8866") && !autopsy.server.is_home_host("")
+}
+
+test "summary: sources fit the room they are given" {
+    let clues: Vec<Clue> = []
+    for i in 0..6u64 { clues.push(Clue { n: i + 1, title: "T$i", host: "h.example", date: "", text: std.text.repeat("word ", 400) }) }
+    let q = question("q", "", clues, 3000)
+    assert q.len() < 3000 + 6 * 60
+    assert q.contains("[6] T5 (h.example)")
+    let d = Draft { id: "x", q: "q", say: "more?", past: [Turn { role: "user", text: "u1" }, Turn { role: "assistant", text: "a1" }], clues, sources: [] }
+    assert autopsy.llama.messages(d, "2026-12-25", 500, 2).len() == 4
+    let few = autopsy.llama.messages(d, "2026-12-25", 500, 0)
+    assert few.len() == 2 && few[0].role == "system" && few[1].text.contains("more?")
+}
+
+test "phone: every certificate of its own list can be read" {
+    let t = tls.TrustStore.new()
+    let all = autopsy.phone.all_roots()
+    let refused: u64 = 0
+    for der in all { if (try t.insert_der(der)).is_err() { refused += 1 } }
+    // A few very old ones break today's rules. No engine needs them.
+    assert all.len() > 110 && t.len() >= 108 && refused <= 4
+}

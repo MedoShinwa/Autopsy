@@ -1,0 +1,45 @@
+# Builds the other iPhone browser, the one made from Firefox for iOS. It needs a Mac with Xcode 27.1 and one to two
+# hours, and only runs when you ask for it: open the Actions tab, choose "iPhone browser from Firefox" and press
+# "Run workflow". The app is then under "Artifacts" on the page of that run.
+name: iPhone browser from Firefox
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v5
+
+      # The browser needs more disk than a fresh machine has free.
+      - name: Remove the other versions of Xcode
+        run: |
+          used=$(cd "$(xcode-select -p)/../.." && pwd -P)
+          echo "Using $used"
+          for app in /Applications/Xcode*.app; do
+            real=$(cd "$app" && pwd -P)
+            if [ "$real" != "$used" ] && [ -d "$real" ]; then sudo rm -rf "$real"; fi
+          done
+          df -h /
+
+      - name: Build
+        run: sh ios/build_ipa.sh
+
+      - name: Keep the app
+        uses: actions/upload-artifact@v6
+        with:
+          name: Autopsy-Firefox-iPhone
+          path: ios/build/Autopsy-*.ipa
+          if-no-files-found: error
+
+      - name: Keep the log of a failed build
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: xcodebuild-log
+          path: ios/build/xcodebuild.log

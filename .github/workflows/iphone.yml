@@ -1,0 +1,49 @@
+# Builds the iPhone app on a Mac, with the search server fresh from the source. It takes a few minutes.
+#
+# A release that comes with its own Autopsy.ipa in release/VERSION/ does not need this. For the others it runs by
+# itself after the release and adds the app to it. To build by hand, open the Actions tab, choose "iPhone app"
+# and press "Run workflow". The app is then under "Artifacts" on the page of that run.
+name: iPhone app
+
+on:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Get the tools
+        run: brew install lld librsvg
+
+      - name: Build the search server
+        run: sh ios/build_library.sh ios/files
+
+      - name: Build the app
+        run: sh ios/app/build.sh
+
+      - name: Keep the app
+        uses: actions/upload-artifact@v6
+        with:
+          name: Autopsy-iPhone
+          path: dist/Autopsy.ipa
+          if-no-files-found: error
+
+      - name: Add it to the release
+        run: |
+          version=$(sed -n 's/^ *version: "\(.*\)"/\1/p' package.blood | head -1)
+          tag="v${version%.0}"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            gh release upload "$tag" dist/Autopsy.ipa --clobber
+          else
+            echo "There is no release $tag yet, so the app is only under Artifacts."
+          fi

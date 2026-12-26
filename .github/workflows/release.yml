@@ -5,6 +5,9 @@
 #
 # The files come from release/VERSION/ when that folder exists. For a later version, raise the number in
 # package.blood and push: without a folder for it, the programs are built here from the source.
+#
+# The iPhone app is in that folder as well. When there is no folder, iphone.yml builds it on a Mac a few minutes
+# later and adds it to the release. If that fails, the release with the other programs stays as it is.
 name: Release
 
 on:
@@ -23,6 +26,9 @@ jobs:
   release:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    outputs:
+      new: ${{ steps.version.outputs.new }}
+      phone: ${{ steps.version.outputs.phone }}
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
@@ -43,6 +49,7 @@ jobs:
             echo "new=yes" >> "$GITHUB_OUTPUT"
           fi
           if [ -e "release/$version/Autopsy.exe" ]; then echo "built=yes"; else echo "built=no"; fi >> "$GITHUB_OUTPUT"
+          if [ -e "release/$version/Autopsy.ipa" ]; then echo "phone=yes"; else echo "phone=no"; fi >> "$GITHUB_OUTPUT"
 
       - name: Build from source
         if: steps.version.outputs.new == 'yes' && steps.version.outputs.built == 'no'
@@ -63,8 +70,14 @@ jobs:
           cd "release/$version"
           notes=NOTES.md
           [ -e "$notes" ] || echo "See CHANGELOG.md for what is new." > "$notes"
-          sha256sum *.exe *.AppImage > SHA256SUMS.txt
+          phone=$(ls *.ipa 2>/dev/null || true)
+          sha256sum *.exe *.AppImage $phone > SHA256SUMS.txt
           film=../../media/autopsy-film.mp4
           [ -e "$film" ] || film=
-          gh release create "$tag" *.exe *.AppImage SHA256SUMS.txt $film \
+          gh release create "$tag" *.exe *.AppImage $phone SHA256SUMS.txt $film \
             --title "Autopsy ${tag#v}" --notes-file "$notes" --target "$GITHUB_SHA" --latest
+
+  iphone:
+    needs: release
+    if: needs.release.outputs.new == 'yes' && needs.release.outputs.phone == 'no'
+    uses: ./.github/workflows/iphone.yml

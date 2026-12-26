@@ -217,11 +217,11 @@ priv fn socks_reason(code: u8) -> str {
 }
 
 /// A TCP connection that ends at `host:port`, through `route`.
-priv fn open_tcp(host: str, port: u16, route: Route, deadline: u64) -> std.os.Fd
+priv fn open_tcp(host: str, port: u16, route: Route, near: bool, deadline: u64) -> std.os.Fd
     needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError }
 {
     let (via_host, via_port): (str, u16) = match route.via {
-        .Direct => return dial(host, port, false, deadline)?,
+        .Direct => return dial(host, port, near, deadline)?,
         .HttpProxy { host: h, port: p, .. } => (h.clone(), p),
         .Socks5 { host: h, port: p, .. } => (h.clone(), p),
     }
@@ -267,12 +267,21 @@ priv fn proxy_hello(fd: std.os.Fd, host: str, port: u16, route: Route, deadline:
     if ok is .Err(e) { fail e }
 }
 
-/// Loads the system's certificate roots once. They are shared by every handshake after that.
-priv struct Roots { store: Option<std.sync.Shared<tls.TrustStore>> }
+/// Loads the certificate roots once. They are shared by every handshake after that. `own` holds
+/// certificates to use instead of the system's, or nothing.
+priv struct Roots { store: Option<std.sync.Shared<tls.TrustStore>>, own: Vec<Vec<u8>> }
+
+priv fn roots_new(own: Vec<Vec<u8>>) -> std.sync.Shared<std.sync.Mutex<Roots>> { std.sync.Shared.new_mutex(Roots { store: .None, own: own.clone() }) }
+
+priv fn own_store(own: Vec<Vec<u8>>) -> tls.TrustStore {
+    let t = tls.TrustStore.new()
+    for der in own { let _: Option<()> = try t.insert_der(der) }
+    t
+}
 
 priv fn roots_in(mut r: Roots) -> std.sync.Shared<tls.TrustStore> needs { std.sys.TlsRoots } fails { NetError } {
     if r.store is .None {
-        let loaded = tls.TrustStore.system() catch { _ => fail net_err(.Tls, "cannot read the system's certificates") }
+        let loaded = if r.own.is_empty() { tls.TrustStore.system() catch { _ => fail net_err(.Tls, "cannot read the system's certificates") } } else { own_store(r.own) }
         if std.os.target_os() == 2u8 {
             for der in autopsy.roots.common() { let _: Option<()> = try loaded.insert_der(der) }
         }
@@ -295,7 +304,7 @@ priv fn roots_share(cell: std.sync.Shared<std.sync.Mutex<Roots>>) -> std.sync.Sh
 
 priv fn close_roots(move cell: std.sync.Shared<std.sync.Mutex<Roots>>) {
     std.sync.Shared.release_mutex_with<Roots>(move cell) { move r =>
-        let Roots { store } = move r
+        let Roots { store, .. } = move r
         match move store { .None => (), .Some(s) => std.sync.Shared.release(move s) }
     }
 }
@@ -330,7 +339,7 @@ priv fn tls_parts(host: str) -> (tls.ServerName, [u8; 32]) needs { std.sys.Rando
 }
 
 /// The bytes of one request. Every engine sends the same plain, honest set of headers.
-priv fn request_bytes(call: Call, url: http.Url) -> std.bytes.Bytes {
+priv fn request_bytes(call: Call, url: http.Url, reuse: bool) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(512 + call.body.len())
     out.push_str(if call.post { "POST " } else { "GET " })
     out.push_str(url.target)
@@ -338,7 +347,7 @@ priv fn request_bytes(call: Call, url: http.Url) -> std.bytes.Bytes {
     out.push_str(url.host)
     let usual: u16 = if url.scheme is .Https { 443 } else { 80 }
     if url.port != usual { out.push_str(":${url.port}") }
-    out.push_str("\r\nAccept-Encoding: gzip\r\nConnection: keep-alive\r\n")
+    out.push_str(if reuse { "\r\nAccept-Encoding: gzip\r\nConnection: keep-alive\r\n" } else { "\r\nConnection: close\r\n" })
     out.push_str(call.headers)
     if call.post { out.push_str("Content-Length: ${call.body.len()}\r\n") }
     out.push_str("\r\n")
@@ -442,22 +451,145 @@ priv fn exchange(mut sock: http.Socket, bytes: std.bytes.Bytes, max_bytes: u64, 
     Exchange { answer: Answer { status, headers, body }, reusable: clean && !close && minor == 1 }
 }
 
-pub layer Wire.Live: Wire
+/// A new connection to the host of `url`, secured when it is an https address.
+priv fn open_socket(roots: std.sync.Shared<std.sync.Mutex<Roots>>, url: http.Url, route: Route, near: bool, deadline: u64) -> http.Socket
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { NetError }
+{
+    let anchors: Option<std.sync.Shared<tls.TrustStore>> = if url.scheme is .Https { .Some(roots_share(roots)?) } else { .None }
+    let opened = try open_tcp(url.host, url.port, route, near, deadline)
+    match move opened {
+        .Err(e) => {
+            match move anchors { .None => (), .Some(a) => std.sync.Shared.release(move a) }
+            fail e
+        },
+        .Ok(fd) => match move anchors {
+            .Some(a) => connect_tls(move fd, url.host, move a, deadline)?,
+            .None => http.Socket.from_fd(move fd) catch { e => fail io_err(e, .Connect) },
+        },
+    }
+}
+
+/// How often a silent connection is looked at, so that someone who gave up is noticed.
+priv const TICK_NS: u64 = 400_000_000
+
+/// Reads once like `pull`, but calls `sink` with nothing while it waits. `.None` means it said stop.
+priv fn pull_patiently(mut sock: http.Socket, mut into: std.bytes.Bytes, quiet_ns: u64, sink: ([u8]) -> bool) -> Option<bool>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError }
+{
+    let from = std.sys.Clock.now()
+    let nothing = std.bytes.Bytes.new()
+    loop {
+        let got = try pull(mut sock, mut into, std.sys.Clock.now() + TICK_NS)
+        match got {
+            .Ok(more) => return .Some(more),
+            .Err(e) => {
+                if !(e.fault is .Timeout) || std.sys.Clock.now() - from > quiet_ns { fail e }
+                if !sink(nothing.view_of()) { return .None }
+            },
+        }
+    }
+}
+
+priv fn exchange_flow(mut sock: http.Socket, bytes: std.bytes.Bytes, quiet_ms: u64, sink: ([u8]) -> bool) -> Answer
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError }
+{
+    let quiet = quiet_ms * 1_000_000
+    sock.write_all(bytes.view_of(), http.read_deadline(std.sys.Clock.now(), 20_000)) catch {
+        std.sys.IoError { kind, .. } => fail sock_err(kind)
+        _ => fail net_err(.Broken, "the secure connection was cut")
+    }
+    let garbled = net_err(.Broken, "the server sent a malformed reply")
+    let rx = std.bytes.Bytes.with_capacity(READ_STEP)
+    let stopped = Answer { status: 0, headers: "", body: [] }
+    let head: http.ReplyHead = loop {
+        let scan: u64 = 0
+        if (try http.scan_head(rx.view_of(), mut scan)).is_ok() {
+            let got = http.parse_reply_head(rx.view_of(), false) catch { _ => fail garbled }
+            if got.status >= 200 { break got }
+            rx.consume(got.body_start)
+            continue
+        }
+        if rx.len() > 65_536 { fail garbled }
+        match pull_patiently(mut sock, mut rx, quiet, sink)? {
+            .None => return stopped,
+            .Some(more) => if !more { fail net_err(.Broken, "the server hung up") }
+        }
+    }
+    let http.ReplyHead { status, headers, framing, body_start, .. } = move head
+    rx.consume(body_start)
+    let live = status < 300
+    let body = std.bytes.Bytes.new()
+    let decoder = http.ChunkedDecoder.new()
+    let left: u64 = match framing { .Sized(len) => len, .Empty => 0, _ => 0xffff_ffff_ffff }
+    let chunked = framing is .Chunked
+    let open_ended = framing is .UntilClose
+    while left > 0 && !(chunked && decoder.is_done()) {
+        if rx.is_empty() {
+            match pull_patiently(mut sock, mut rx, quiet, sink)? {
+                .None => return stopped,
+                .Some(more) => if !more {
+                    if open_ended { break }
+                    fail net_err(.Broken, "the reply was cut short")
+                }
+            }
+        }
+        let piece = std.bytes.Bytes.new()
+        if chunked {
+            let used = decoder.feed_bounded(rx.view_of(), mut piece, 0xffff_ffff) catch { _ => fail garbled }
+            if used == 0 && !decoder.is_done() {
+                // Half a chunk header. Read more behind it.
+                match pull_patiently(mut sock, mut rx, quiet, sink)? {
+                    .None => return stopped,
+                    .Some(more) => if !more { fail net_err(.Broken, "the reply was cut short") }
+                }
+                continue
+            }
+            rx.consume(used)
+        } else {
+            let take = std.num.min(rx.len(), left)
+            piece.push_bytes(rx.view_range(0, take))
+            rx.consume(take)
+            left -= take
+        }
+        if piece.is_empty() { continue }
+        if live {
+            if !sink(piece.view_of()) { return stopped }
+        } else {
+            if body.len() < 200_000 { body.push_bytes(piece.view_of()) }
+        }
+    }
+    Answer { status, headers, body: std.bytes.Bytes.into_vec(move body) }
+}
+
+priv fn live_flow(roots: std.sync.Shared<std.sync.Mutex<Roots>>, call: Call, route: Route, sink: ([u8]) -> bool) -> Answer
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { NetError }
+{
+    let url = http.parse_url(call.url) catch { _ => fail net_err(.BadUrl, "not a usable address") }
+    let bytes = request_bytes(call, url, false)
+    let sock = open_socket(roots, url, route, call.near, http.read_deadline(std.sys.Clock.now(), std.num.min(call.timeout_ms, 10_000)))?
+    let got = try exchange_flow(mut sock, bytes, call.timeout_ms, sink)
+    sock.close_before(0)
+    match move got { .Ok(a) => a, .Err(e) => fail e }
+}
+
+/// `own` replaces the system's certificates where a program cannot read those, as on iOS.
+pub layer Wire.Live(own: Vec<Vec<u8>>): Wire
     needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
 {
     let pool: std.sync.Shared<std.sync.Mutex<Pool>> = std.sync.Shared.new_mutex(Pool { idle: Vec.new_linear<Idle>() })
-    let roots: std.sync.Shared<std.sync.Mutex<Roots>> = std.sync.Shared.new_mutex(Roots { store: .None })
+    let roots: std.sync.Shared<std.sync.Mutex<Roots>> = roots_new(own)
     defer close_pool(move pool)
     defer close_roots(move roots)
 
     fn send(call: Call, route: Route) -> Answer fails { NetError } { live_send(pool, roots, call, route)? }
+    fn flow(call: Call, route: Route, sink: ([u8]) -> bool) -> Answer fails { NetError } { live_flow(roots, call, route, sink)? }
 }
 
 priv fn live_send(pool: std.sync.Shared<std.sync.Mutex<Pool>>, roots: std.sync.Shared<std.sync.Mutex<Roots>>, call: Call, route: Route) -> Answer
     needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { NetError }
 {
     let url = http.parse_url(call.url) catch { _ => fail net_err(.BadUrl, "not a usable address") }
-    let bytes = request_bytes(call, url)
+    let bytes = request_bytes(call, url, true)
     let deadline = http.read_deadline(std.sys.Clock.now(), call.timeout_ms)
     let secure = url.scheme is .Https
     let key = "${route.name}|$secure|${url.host}:${url.port}"
@@ -481,18 +613,7 @@ priv fn live_send(pool: std.sync.Shared<std.sync.Mutex<Pool>>, roots: std.sync.S
         },
     }
 
-    let anchors: Option<std.sync.Shared<tls.TrustStore>> = if secure { .Some(roots_share(roots)?) } else { .None }
-    let opened = try open_tcp(url.host, url.port, route, deadline)
-    let sock: http.Socket = match move opened {
-        .Err(e) => {
-            match move anchors { .None => (), .Some(a) => std.sync.Shared.release(move a) }
-            fail e
-        },
-        .Ok(fd) => match move anchors {
-            .Some(a) => connect_tls(move fd, url.host, move a, deadline)?,
-            .None => http.Socket.from_fd(move fd) catch { e => fail io_err(e, .Connect) },
-        },
-    }
+    let sock = open_socket(roots, url, route, call.near, deadline)?
     let got = try exchange(mut sock, bytes, call.max_bytes, deadline)
     match move got {
         .Ok(x) => finish(pool, move sock, move x, key),

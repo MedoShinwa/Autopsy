@@ -18,7 +18,7 @@ jobs:
       - name: Install Blood
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q clang lld
+          sudo apt-get install -y -q clang lld librsvg2-bin
           sh tools/install_blood.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Test the app
@@ -31,3 +31,9 @@ jobs:
       - name: Check the film program
         working-directory: film
         run: blood check
+      - name: Build the iPhone app
+        run: LLD="$(ls /usr/lib/llvm-*/bin/ld64.lld | tail -1)" sh ios/app/build.sh
+      - name: Check that the changes to Firefox still fit
+        run: |
+          sh ios/prepare.sh "$RUNNER_TEMP/browser"
+          test -e "$RUNNER_TEMP/browser/firefox-ios/Client/Autopsy/AutopsyServer.swift"

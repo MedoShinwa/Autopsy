@@ -20,6 +20,8 @@ pub struct Settings {
     pub allow_origins: Vec<str> = []
     /// Whether the search box asks DuckDuckGo or Wikipedia for suggestions while someone types.
     pub suggestions: bool = true
+    /// How the AI summary starts out. `Brain` holds what it is now.
+    pub ai: Ai = Ai {}
 }
 
 pub fn Settings.routes(s: Settings) -> Vec<autopsy.net.Route> {

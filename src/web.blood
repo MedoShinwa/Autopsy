@@ -60,7 +60,10 @@ pub fn e(s: str) -> str {
 
 priv fn head(mut o: str, title: str, p: Prefs) {
     let theme: str = if p.theme.is_empty() { "" } else { " data-theme=\"${p.theme}\"" }
-    o.push("<!doctype html>\n<html lang=\"en\"$theme><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>")
+    o.push("<!doctype html>\n<html lang=\"en\"$theme><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"theme-color\" content=\"")
+    // Phones paint the strip behind the clock with this. It is the colour at the top of the page.
+    o.push(if title == "Autopsy" { "#e0a840" } else { "#2a0508" })
+    o.push("\"><title>")
     esc(mut o, title)
     o.push("</title><meta name=\"referrer\" content=\"no-referrer\"><link rel=\"icon\" type=\"image/svg+xml\" href=\"/icon.svg\"><link rel=\"stylesheet\" href=\"/style.css?v=${autopsy.VERSION}\"><link rel=\"search\" type=\"application/opensearchdescription+xml\" title=\"Autopsy\" href=\"/opensearch.xml\"><script defer src=\"/app.js?v=${autopsy.VERSION}\"></script></head>")
 }
@@ -197,7 +200,7 @@ priv fn where_text(url: str) -> str {
     autopsy.clip("${autopsy.host_of(url)} $clean".trim(), 120)
 }
 
-pub fn results(ask: autopsy.Ask, f: autopsy.Found, p: Prefs) -> str {
+pub fn results(ask: autopsy.Ask, f: autopsy.Found, p: Prefs, ai: autopsy.Ai) -> str {
     let o: str = std.text.with_capacity(4000 + f.results.len() * 900)
     head(mut o, if ask.q.is_empty() { "${ask.category.label()} search \u{2013} Autopsy" } else { "${ask.q} \u{2013} Autopsy" }, p)
     o.push("<body>")
@@ -216,6 +219,7 @@ pub fn results(ask: autopsy.Ask, f: autopsy.Found, p: Prefs) -> str {
     } else if f.age is .Stale {
         o.push("<div class=\"note\" style=\"margin-bottom:24px\"><h2>These are from an earlier search</h2><p>${e(autopsy.mcp.empty_note(autopsy.Found { offline: f.offline, wait: f.wait }))}</p></div>")
     }
+    if ai.ready() && ask.page == 1 && !f.results.is_empty() && (ask.category is .General | .News | .Science) { panel(mut o, ask, p, ai) }
     if wide {
         o.push("<ul class=\"grid\">")
         for r in f.results {
@@ -230,7 +234,9 @@ pub fn results(ask: autopsy.Ask, f: autopsy.Found, p: Prefs) -> str {
         o.push("<ol class=\"hits\">")
         for r in f.results {
             let pic = p.pictures && !r.hit.thumb.is_empty()
-            o.push("<li class=\"hit${if pic { " pic" } else { "" }}\"><div><span class=\"where\">${e(where_text(r.hit.url))}</span><h2 dir=\"auto\"><a href=\"${e(r.hit.url)}\"$away>")
+            // A result written from right to left turns around as a whole, its address excepted.
+            let turn: str = if autopsy.right_to_left(if r.hit.title.is_empty() { r.hit.text } else { r.hit.title }) { " dir=\"rtl\"" } else { "" }
+            o.push("<li class=\"hit${if pic { " pic" } else { "" }}\"$turn><div><span class=\"where\"><bdi dir=\"ltr\">${e(where_text(r.hit.url))}</bdi></span><h2 dir=\"auto\"><a href=\"${e(r.hit.url)}\"$away>")
             esc(mut o, r.hit.title)
             o.push("</a></h2>")
             if !r.hit.text.is_empty() { o.push("<p dir=\"auto\">${e(r.hit.text)}</p>") }
@@ -256,6 +262,13 @@ pub fn results(ask: autopsy.Ask, f: autopsy.Found, p: Prefs) -> str {
     side(mut o, ask, f, p, away)
     o.push("</main></body></html>")
     o
+}
+
+/// The place of the AI summary. The script fills it, so without scripts it stays hidden.
+priv fn panel(mut o: str, ask: autopsy.Ask, p: Prefs, ai: autopsy.Ai) {
+    let arabic = autopsy.answer_language(ask.q) == "Arabic"
+    let turn: str = if autopsy.right_to_left(ask.q) { "rtl" } else { "ltr" }
+    o.push("<section class=\"ai\" dir=\"$turn\" lang=\"${if arabic { "ar" } else { "en" }}\" data-start=\"${if ai.auto { "auto" } else { "button" }}\" data-search=\"${e(autopsy.net.cut(link(ask, ask.category, 1), 8, link(ask, ask.category, 1).len()))}\" data-icons=\"${if p.pictures { "1" } else { "0" }}\" data-tab=\"${if p.new_tab { "1" } else { "0" }}\" hidden></section>")
 }
 
 priv fn nothing(mut o: str, ask: autopsy.Ask, f: autopsy.Found) {
@@ -403,11 +416,63 @@ pub fn connect(p: Prefs, here: str, program: str, config: str) -> str {
     o
 }
 
-pub fn settings(p: Prefs, saved: bool, can_stop: bool) -> str {
+/// The same page inside the iPhone browser, which is the only thing that can talk to its server.
+pub fn connect_phone(p: Prefs) -> str {
+    let o: str = ""
+    plain(mut o, "Connect", p)
+    o.push("<h1>Connect</h1><p>Here Autopsy runs inside the browser on your phone and answers only this browser. Other apps and devices use Autopsy on a computer instead.</p>")
+    o.push("<p>To have your own models write the summaries, give the address of your llama-server in the <a href=\"/settings#summary\">settings</a>.</p></main></body></html>")
+    o
+}
+
+/// The part of the settings page about the AI summary.
+priv fn ai_settings(mut o: str, saved: str, owner: bool, ai: autopsy.Ai, config: str, phone: bool) {
+    o.push("<h2 id=\"summary\">AI summary</h2><p>Reads the first results of a search and writes a short answer above them, with links to where each fact comes from.</p>")
+    if saved == "ai" { o.push("<div class=\"note\" role=\"status\" style=\"margin-top:14px\"><p>AI settings saved.</p></div>") }
+    if saved == "ai-not" { o.push("<div class=\"note\" role=\"alert\" style=\"margin-top:14px\"><p>These settings work until Autopsy closes, but they could not be written to ${e(config)}.</p></div>") }
+    if !owner {
+        o.push("<p>Now: <b>${match ai.maker { .Off => "off", .Llama => "llama.cpp", .Gemini => "Gemini" }}</b>. Other devices can reach this server, so this can only be changed in the settings file on the computer it runs on: ${e(config)}</p>")
+        return
+    }
+    o.push("<form method=\"post\" action=\"/settings/ai\" id=\"ai-form\" autocomplete=\"off\"><div class=\"set\"><label for=\"maker\">Written by</label><select id=\"maker\" name=\"maker\">")
+    for (value, label) in [("off", "Nobody, no summaries"), ("llama.cpp", "My own models with llama.cpp"), ("gemini", "Google Gemini")] { option(mut o, value, label, ai.maker.slug()) }
+    o.push("</select><label for=\"start\">Starts</label><select id=\"start\" name=\"start\">")
+    for (value, label) in [("auto", "With every web search"), ("button", "When I ask for it")] { option(mut o, value, label, if ai.auto { "auto" } else { "button" }) }
+    o.push("</select></div>")
+
+    o.push("<div data-maker=\"llama.cpp\"><div class=\"set\"><label for=\"llama_url\">Address of llama-server</label><input id=\"llama_url\" name=\"llama_url\" inputmode=\"url\" autocapitalize=\"off\" autocorrect=\"off\" spellcheck=\"false\" placeholder=\"http://192.168.1.20:8080\" value=\"${e(ai.llama_url)}\">")
+    secret(mut o, "llama", "API key, if it has one", !ai.llama_key.is_empty())
+    picker(mut o, "llama", ai.llama_model)
+    o.push("</div><p class=\"hint\" id=\"llama-hint\">The context size is the one your llama-server was started with. Autopsy reads it from the server and stays inside it.</p>")
+    if phone { o.push("<p class=\"hint\">Start llama-server on your computer with <b>--host 0.0.0.0</b> and keep the phone on the same Wi-Fi. When iOS asks whether Autopsy may find devices on your network, choose Allow. You can change that later in the Settings app under Privacy, Local Network.</p>") }
+    o.push("</div>")
+
+    o.push("<div data-maker=\"gemini\"><div class=\"set\">")
+    secret(mut o, "gemini", "API key", !ai.gemini_key.is_empty())
+    picker(mut o, "gemini", ai.gemini_model)
+    o.push("</div><p class=\"hint\" id=\"gemini-hint\">You get a key at <a href=\"https://aistudio.google.com/apikey\" rel=\"noreferrer\">aistudio.google.com/apikey</a>. Your searches and the text of the first results are sent to Google.</p></div>")
+    o.push("<div class=\"actions\"><button class=\"act\">Save AI settings</button></div></form>")
+}
+
+/// A field for a key. A saved key is never sent back to the page.
+priv fn secret(mut o: str, who: str, label: str, saved: bool) {
+    o.push("<label for=\"${who}_key\">$label</label><span><input type=\"password\" id=\"${who}_key\" name=\"${who}_key\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" placeholder=\"${if saved { "Saved. Type to replace it" } else { "" }}\">")
+    if saved { o.push("<label class=\"inline\"><input type=\"checkbox\" name=\"${who}_forget\" value=\"1\"> Forget the saved key</label>") }
+    o.push("</span>")
+}
+
+/// The model field. The script turns it into a list from the server.
+priv fn picker(mut o: str, who: str, now: str) {
+    o.push("<label for=\"${who}_model\">Model</label><span class=\"pick\"><input id=\"${who}_model\" name=\"${who}_model\" autocapitalize=\"off\" spellcheck=\"false\" value=\"${e(now)}\"><button type=\"button\" class=\"small\" data-list=\"$who\" hidden>Show models</button></span>")
+}
+
+pub fn settings(p: Prefs, saved: str, can_stop: bool, ai: autopsy.Ai, config: str, phone: bool) -> str {
     let o: str = ""
     plain(mut o, "Settings", p)
-    o.push("<h1>Settings</h1><p>These belong to this browser and are kept in a cookie.</p>")
-    if saved { o.push("<div class=\"note\" role=\"status\" style=\"margin-top:18px\"><p>Settings saved.</p></div>") }
+    o.push("<h1>Settings</h1>")
+    ai_settings(mut o, saved, can_stop, ai, config, phone)
+    o.push("<h2>Search</h2><p>These belong to this browser and are kept in a cookie.</p>")
+    if saved == "1" { o.push("<div class=\"note\" role=\"status\" style=\"margin-top:18px\"><p>Settings saved.</p></div>") }
     o.push("<form method=\"post\" action=\"/settings\"><div class=\"set\"><label for=\"theme\">Colours</label><select id=\"theme\" name=\"theme\">")
     for (value, label) in [("", "Same as the system"), ("dark", "Dark"), ("light", "Light")] { option(mut o, value, label, p.theme) }
     o.push("</select><label for=\"safe\">Safe search</label><select id=\"safe\" name=\"safe\">")
@@ -415,7 +480,7 @@ pub fn settings(p: Prefs, saved: bool, can_stop: bool) -> str {
     o.push("</select><label for=\"lang\">Results in</label><select id=\"lang\" name=\"lang\">")
     languages(mut o, p.lang)
     o.push("</select></div><div class=\"checks\"><label><input type=\"checkbox\" name=\"new_tab\" value=\"1\"${if p.new_tab { " checked" } else { "" }}> Open results in a new tab</label><label><input type=\"checkbox\" name=\"pictures\" value=\"1\"${if p.pictures { " checked" } else { "" }}> Show pictures</label></div>")
-    o.push("<p>Pictures come straight from the sites that host them, so those sites see your address.</p><h2>Engines to use</h2>")
+    o.push("<p>Pictures come straight from the sites that host them, so those sites see your address.</p><h3>Engines to use</h3>")
     for (c, _, label) in autopsy.CATEGORIES {
         o.push("<fieldset style=\"border:0;padding:0;margin:0\"><legend style=\"font-weight:600;padding:0\">$label</legend><div class=\"checks\">")
         for i in 0..autopsy.DONORS.len() {
@@ -425,7 +490,7 @@ pub fn settings(p: Prefs, saved: bool, can_stop: bool) -> str {
         o.push("</div></fieldset>")
     }
     o.push("<div class=\"actions\"><button class=\"act\">Save settings</button></div></form>")
-    if can_stop { o.push("<h2>Stop the server</h2><p>Search and AI tools stop working until you start Autopsy again.</p><form class=\"actions\" method=\"post\" action=\"/stop\"><button class=\"act quiet\">Stop Autopsy</button></form>") }
+    if can_stop && !phone { o.push("<h2>Stop the server</h2><p>Search and AI tools stop working until you start Autopsy again.</p><form class=\"actions\" method=\"post\" action=\"/stop\"><button class=\"act quiet\">Stop Autopsy</button></form>") }
     o.push("<h2>About</h2><p>Autopsy ${autopsy.VERSION}, written in <a href=\"https://github.com/anomalyco/blood\">Blood</a>. Free software under the AGPL 3.0 or later. The way engines are asked follows <a href=\"https://github.com/searxng/searxng\">SearXNG</a>.</p>")
     o.push("</main></body></html>")
     o

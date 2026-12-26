@@ -1,6 +1,6 @@
 Package {
     name: "autopsy"
-    version: "1.0.0"
+    version: "1.2.0"
     entry: "autopsy.main"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
@@ -71,6 +71,11 @@ Package {
             "TranslateMessage",
             "lstrcpyW",
             "autopsy_window",
+            "autopsy_open",
+            "autopsy_serve",
+            "autopsy_stop",
+            "autopsy_shield_open",
+            "autopsy_shield_script",
         ]
         windows: Link {
             libs: ["user32", "gdi32", "shell32", "dwmapi"]

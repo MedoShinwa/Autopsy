@@ -1,7 +1,7 @@
 /// The words every other file uses: what was asked, what came back, and why an engine failed.
 namespace autopsy
 
-pub const VERSION: str = "1.0.0"
+pub const VERSION: str = "1.2.0"
 pub const SOURCE_NAME: str = "Autopsy"
 
 @derive(Copy, Eq, Show, Hash)

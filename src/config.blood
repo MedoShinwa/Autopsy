@@ -50,6 +50,25 @@ engine_timeout = 4500
 # Searches that can run at the same time.
 workers = 4
 
+# ---- AI summary ----
+# The Settings page changes these for you, without a restart.
+
+# Who writes the summary above the results: off, llama.cpp or gemini.
+# With gemini, your searches and the text of the first results are sent to Google.
+summary = off
+
+# auto: with every web search. button: only when you ask for it.
+summary_start = auto
+
+# Your llama-server, for example http://192.168.1.20:8080, and its API key if it has one.
+llama_address =
+llama_key =
+llama_model =
+
+# A key from https://aistudio.google.com/apikey
+gemini_key =
+gemini_model =
+
 # ---- Other ----
 
 # Ask DuckDuckGo or Wikipedia for suggestions while you type.
@@ -110,6 +129,15 @@ pub fn parse(text: str) -> Loaded {
             }
             "brave_key" => { if !value.is_empty() { s.keys.push(("brave", header_safe(value))) } }
             "marginalia_key" => { if !value.is_empty() { s.keys.push(("marginalia", header_safe(value))) } }
+            "summary" => { if autopsy.Maker.parse(value) is .Some(m) { s.ai.maker = m } else { bad.push(wrong) } }
+            "summary_start" => { match value { "auto" => { s.ai.auto = true }, "button" => { s.ai.auto = false }, _ => bad.push(wrong) } }
+            "llama_address" => {
+                if value.is_empty() { s.ai.llama_url = "" } else if clean_address(value) is .Some(a) { s.ai.llama_url = a } else { bad.push(wrong) }
+            }
+            "llama_key" => { s.ai.llama_key = header_safe(value) }
+            "llama_model" => { s.ai.llama_model = value.clone() }
+            "gemini_key" => { s.ai.gemini_key = header_safe(value) }
+            "gemini_model" => { s.ai.gemini_model = model_name(value) }
             "engines_off" => for one in items(value) {
                 match autopsy.donor_at(one) { .Some(i) => s.off.push(autopsy.DONORS[i].name.clone()), .None => bad.push("line $row: there is no engine called ${autopsy.clip(one, 40)}") }
             }
@@ -129,11 +157,84 @@ priv fn whole(v: str, least: u64, most: u64) -> Option<u64> {
     if n < least || n > most { .None } else { .Some(n) }
 }
 
+/// A llama-server address the way requests need it: `192.168.1.20:8080/v1/` gives `http://192.168.1.20:8080`.
+pub fn clean_address(v: str) -> Option<str> {
+    let a = v.trim()
+    if !a.contains("://") { a = "http://$a" }
+    while a.ends_with("/") { a = autopsy.net.cut(a, 0, a.len() - 1) }
+    if a.ends_with("/v1") { a = autopsy.net.cut(a, 0, a.len() - 3) }
+    while a.ends_with("/") { a = autopsy.net.cut(a, 0, a.len() - 1) }
+    if !autopsy.is_web_url(a) || a.contains("?") || a.contains("#") || a.contains("@") || a.len() > 300 { return .None }
+    match (try http.parse_url(a)) { .Ok(u) => if u.host.is_empty() { .None } else { .Some(a) }, .Err(_) => .None }
+}
+
+/// The AI settings as lines of the file.
+pub fn ai_lines(a: autopsy.Ai) -> Vec<(str, str)> {
+    [
+        ("summary", a.maker.slug()), ("summary_start", if a.auto { "auto" } else { "button" }),
+        ("llama_address", a.llama_url.clone()), ("llama_key", a.llama_key.clone()), ("llama_model", a.llama_model.clone()),
+        ("gemini_key", a.gemini_key.clone()), ("gemini_model", a.gemini_model.clone()),
+    ]
+}
+
+/// `text` with new values for `lines`. Everything else, comments included, stays as it was.
+pub fn with_values(text: str, lines: Vec<(str, str)>) -> str {
+    let windows = text.contains("\r\n")
+    let out: Vec<str> = []
+    let done: Vec<str> = []
+    for raw in text.replace("\r\n", "\n").split("\n") {
+        let put = raw.clone()
+        let t = raw.trim()
+        let eq = t.find("=") ?? 0
+        if eq > 0 && !t.starts_with("#") {
+            let name = std.text.ascii_lower_str(autopsy.net.cut(t, 0, eq).trim())
+            for (key, value) in lines { if key == name { put = one_line(key, value); done.push(key.clone()) } }
+        }
+        out.push(put)
+    }
+    let missing: Vec<str> = []
+    for (key, value) in lines { if !done.contains(key) { missing.push(one_line(key, value)) } }
+    if !missing.is_empty() {
+        while !out.is_empty() && out[out.len() - 1].trim().is_empty() { let _ = try out.pop() }
+        out.push("")
+        out.push("# ---- AI summary ----")
+        out.append_cloned(missing)
+        out.push("")
+    }
+    std.text.join(out, if windows { "\r\n" } else { "\n" })
+}
+
+/// Values never carry a line break into the file.
+priv fn one_line(key: str, value: str) -> str {
+    let kept = std.bytes.Bytes.new()
+    let bs: [u8] = value
+    for b in bs { if b >= 32 && b != 127 { kept.push_byte(b) } }
+    let v = std.text.from_utf8_lossy(kept.view_of()).trim()
+    if v.is_empty() { "$key =" } else { "$key = $v" }
+}
+
+/// Saves the AI settings into the file at `path`.
+pub fn save_ai(path: str, a: autopsy.Ai) -> bool needs { std.sys.Fs } {
+    let text: str = std.sys.Fs.read_text(path) ?? template()
+    make_folder(folder_of(path))
+    let bytes = std.bytes.of_str(with_values(text, ai_lines(a)))
+    match (try std.sys.Fs.write_atomic(path, bytes)) { .Ok(_) => true, .Err(_) => false }
+}
+
 /// Keys go into request headers, so nothing but printable characters may pass.
-priv fn header_safe(v: str) -> str {
+pub fn header_safe(v: str) -> str {
     let out = std.bytes.Bytes.new()
     let bs: [u8] = v
     for b in bs { if b > 32 && b < 127 { out.push_byte(b) } }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// A Gemini model's name goes into an address, so only the characters such names use may pass.
+pub fn model_name(v: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let t: str = if v.trim().starts_with("models/") { autopsy.net.cut(v.trim(), 7, v.trim().len()) } else { v.trim() }
+    let bs: [u8] = t
+    for b in bs { if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' { out.push_byte(b) } }
     std.text.from_utf8_lossy(out.view_of())
 }
 

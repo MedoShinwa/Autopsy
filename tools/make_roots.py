@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Writes src/roots.blood from Mozilla's certificate list (Debian's ca-certificates package)."""
+"""Writes src/roots.blood and src/phone_roots.blood from Mozilla's certificate list.
+
+The first takes 35 common certificates from Debian's ca-certificates package. The second takes the whole list
+from the certifi package: pip install --upgrade certifi
+"""
 import base64, pathlib, re
 
 NAMES = """GTS_Root_R1 GTS_Root_R3 GTS_Root_R4 GlobalSign_Root_CA_-_R3 GlobalSign_Root_CA_-_R6 GlobalSign_Root_R46
@@ -26,8 +30,11 @@ namespace autopsy.roots
 priv const COMMON: str = "%s"
 
 /// Each certificate on its own.
-pub fn common() -> Vec<Vec<u8>> {
-    let all = std.enc.base64_decode_vec(std.bytes.of_str(COMMON), std.enc.Base64.Standard) ?? []
+pub fn common() -> Vec<Vec<u8>> { apart(COMMON) }
+
+/// Takes a row of certificates apart.
+pub fn apart(joined: str) -> Vec<Vec<u8>> {
+    let all = std.enc.base64_decode_vec(std.bytes.of_str(joined), std.enc.Base64.Standard) ?? []
     let out: Vec<Vec<u8>> = []
     let at: u64 = 0
     // Every certificate starts with 0x30 0x82 and its length in two bytes.
@@ -42,3 +49,19 @@ pub fn common() -> Vec<Vec<u8>> {
 ''' % base64.b64encode(der).decode()
 pathlib.Path(__file__).parent.parent.joinpath("src/roots.blood").write_text(out)
 print(len(NAMES), "roots,", len(der), "bytes")
+
+import certifi
+
+pems = re.findall(r"-----BEGIN CERTIFICATE-----(.*?)-----END", pathlib.Path(certifi.where()).read_text(), re.S)
+der = b"".join(base64.b64decode(p) for p in pems)
+pathlib.Path(__file__).parent.parent.joinpath("src/phone_roots.blood").write_text('''/// Mozilla's whole list of certificate roots, as of certifi %s. iOS does not let a program read its
+/// own list, so the phone library brings this one, the way Firefox does. Made by tools/make_roots.py.
+namespace autopsy.phone
+
+/// The certificates, one after another, in base64.
+priv const ALL_ROOTS: str = "%s"
+
+/// Each certificate on its own.
+pub fn all_roots() -> Vec<Vec<u8>> { autopsy.roots.apart(ALL_ROOTS) }
+''' % (certifi.__version__, base64.b64encode(der).decode()))
+print(len(pems), "roots for the phone,", len(der), "bytes")

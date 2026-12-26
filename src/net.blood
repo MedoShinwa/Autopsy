@@ -52,6 +52,8 @@ pub struct Call {
     pub body: str = ""
     pub timeout_ms: u64 = 5000
     pub max_bytes: u64 = 3_000_000
+    /// Whether this may go to a private address. Only for a server the owner named in the settings.
+    pub near: bool = false
 }
 
 pub fn Call.get(url: str) -> Call { Call { url: url.clone() } }
@@ -88,6 +90,10 @@ pub fn header_in(headers: str, name: str) -> str {
 
 pub shareable service Wire {
     fn send(call: Call, route: Route) -> Answer fails { NetError };
+    /// Like `send`, but hands a 2xx body to `sink` piece by piece as it arrives. `sink` also gets an
+    /// empty piece about twice a second while nothing arrives. When it answers `false` the
+    /// connection is closed. `timeout_ms` limits the silence between two pieces, not the whole reply.
+    fn flow(call: Call, route: Route, sink: ([u8]) -> bool) -> Answer fails { NetError };
 }
 
 /// Reads a proxy setting such as `socks5://127.0.0.1:9050` or `http://user:pass@10.0.0.2:8080`.

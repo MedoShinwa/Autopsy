@@ -6,7 +6,50 @@ SearXNG (https://github.com/searxng/searxng, AGPL-3.0-or-later)
   rewritten in Blood.
 
 Mozilla's certificate list (https://wiki.mozilla.org/CA, MPL 2.0)
-  src/roots.blood holds 35 of its certificates, unchanged.
+  src/roots.blood holds 35 of its certificates, and src/phone_roots.blood all 113 of the list that the
+  Python package certifi 2026.11.20 carries, unchanged.
+
+Firefox for iOS (https://github.com/mozilla-mobile/firefox-ios, MPL 2.0)
+  The other iPhone browser in the ios folder is made from its source. Those files stay under the MPL 2.0; that
+  browser as a whole, with the search server in it, is under the AGPL. Firefox and Mozilla are
+  trademarks of the Mozilla Foundation, which has nothing to do with this app.
+
+AdGuard's filter lists (https://github.com/AdguardTeam/FiltersRegistry, LGPL-3.0)
+  The iPhone app blocks ads with the lists Base, Mobile Ads, Mobile App Banners, Tracking Protection and
+  Liste AR, as of commit fc1ec3c03fd4 of 25 December 2026. They contain rules of EasyList, EasyPrivacy and other
+  authors, who are named at the top of each list. ios/shield/lists.zip holds them in the form WebKit reads.
+
+AdGuard's SafariConverterLib, Scriptlets and ExtendedCss (https://github.com/AdguardTeam, GPL-3.0)
+  SafariConverterLib (commit 28efef79) turned the lists into that form. The code of Scriptlets 3.0.1 and
+  ExtendedCss 2.3.0 is inside ios/shield/lists.zip, runs in web pages in the iPhone app, and is unchanged.
+  The licence is at https://www.gnu.org/licenses/gpl-3.0.html. AdGuard has nothing to do with this app.
+
+Video Speed Controller (https://github.com/igrigorik/videospeed, commit 28d66dfc, MIT)
+  Sets the speed of videos in the iPhone app. It is inside ios/shield/speed.js.
+  MIT License
+
+  Copyright (c) 2014 Ilya Grigorik
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of
+  this software and associated documentation files (the “Software”), to deal in
+  the Software without restriction, including without limitation the rights to
+  use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+  the Software, and to permit persons to whom the Software is furnished to do so,
+  subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+  FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+  COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+  IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+  CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+WebKit (https://github.com/WebKit/WebKit, BSD) and objc2 (https://github.com/madsmtm/objc2, MIT)
+  ios/app/apple.h lists the parts of Apple's frameworks that the iPhone app uses. A script took their names and
+  types from WebKit's headers and from the objc2 crates.
 
 AppImage type 2 runtime (https://github.com/AppImage/type2-runtime, MIT)
   The start of the .AppImage file.

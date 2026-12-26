@@ -1,0 +1,25 @@
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ arm64-ios ]
+install-name:    '/usr/lib/libSystem.B.dylib'
+exports:
+  - targets:         [ arm64-ios ]
+    symbols:         [ __Block_copy, __Block_object_assign, __Block_object_dispose, __Block_release, __Unwind_Resume,
+                       __NSConcreteGlobalBlock, __NSConcreteMallocBlock, __NSConcreteStackBlock, __NSGetEnviron, ___error,
+                       ___stack_chk_fail, ___stack_chk_guard, ___ulock_wait, ___ulock_wake, __dispatch_main_q, __exit,
+                       __longjmp, __setjmp, __tlv_atexit, __tlv_bootstrap, _accept, _atexit, _bind, _bzero, _calloc,
+                       _clock_gettime, _clock_gettime_nsec_np, _close, _connect, _dispatch_after, _dispatch_async,
+                       _dispatch_queue_create, _dispatch_semaphore_create, _dispatch_semaphore_signal,
+                       _dispatch_semaphore_wait, _dispatch_time, _dlerror, _dlopen, _dlsym, _dprintf, _fchmod, _fcntl,
+                       _fflush, _free, _freeaddrinfo, _fstat, _fstatat, _fsync, _getaddrinfo, _getentropy, _getpagesize,
+                       _getpid, _getppid, _getrlimit, _getsockname, _getsockopt, _issetugid, _kevent64, _kqueue, _listen,
+                       _lstat, _mach_port_deallocate, _mach_thread_self, _madvise, _malloc, _memchr, _memcmp, _memcpy,
+                       _memmove, _memset, _memset_pattern16, _mkdir, _mmap, _mprotect, _munmap, _nanosleep, _open, _openat,
+                       _poll, _posix_memalign, _printf, _pthread_atfork, _pthread_attr_destroy, _pthread_attr_init,
+                       _pthread_attr_set_qos_class_np, _pthread_attr_setguardsize, _pthread_attr_setstacksize,
+                       _pthread_create, _pthread_detach, _pthread_is_threaded_np, _pthread_join, _pthread_key_create,
+                       _pthread_main_np, _pthread_self, _pthread_setspecific, _putchar, _raise, _read, _realloc, _recv,
+                       _renameat, _sched_yield, _send, _setsockopt, _shutdown, _sigaction, _signal, _sigprocmask,
+                       _snprintf, _socket, _strlen, _strstr, _sysconf, _sysctl, _sysctlbyname, _task_self_trap,
+                       _thread_info, _unlinkat, _usleep, _write, dyld_stub_binder ]
+...

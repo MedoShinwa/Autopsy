@@ -16,6 +16,12 @@ priv const STOP: u32 = 9
 priv const MCP: u32 = 10
 priv const MCP_OTHER: u32 = 11
 priv const PREFLIGHT: u32 = 12
+priv const AI_RUN: u32 = 13
+priv const AI_MORE: u32 = 14
+priv const AI_STOP: u32 = 15
+priv const AI_MODELS: u32 = 16
+priv const AI_SWITCH: u32 = 17
+priv const AI_SAVE: u32 = 18
 priv const STYLE: u32 = 20
 priv const SCRIPT: u32 = 21
 priv const ICON: u32 = 22
@@ -27,6 +33,8 @@ priv const ROBOTS: u32 = 25
 pub struct About {
     pub program: str
     pub config: str
+    /// Running inside the iPhone browser.
+    pub phone: bool = false
 }
 
 /// Answers on the network thread: files that never change, and anything unknown.
@@ -44,6 +52,10 @@ pub layer Door: http.Exchange {
         b.add_with_plan(.Delete, "/mcp", MCP_OTHER + ALSO, .Worker {})?
         b.add_with_plan(.Options, "/mcp", PREFLIGHT, .Worker {})?
         b.add_with_plan(.Options, "/search", PREFLIGHT + ALSO, .Worker {})?
+        for (path, id) in [("/ai/run", AI_RUN), ("/ai/stop", AI_STOP), ("/ai/models", AI_MODELS), ("/ai/switch", AI_SWITCH), ("/settings/ai", AI_SAVE)] {
+            b.add_with_plan(.Post, path, id, .Worker { max_bytes: .Some(16_384) })?
+        }
+        b.add_with_plan(.Get, "/ai/more", AI_MORE, .Worker {})?
         for (path, id) in [("/style.css", STYLE), ("/app.js", SCRIPT), ("/icon.svg", ICON), ("/favicon.ico", ICON + ALSO), ("/opensearch.xml", OPENSEARCH), ("/healthz", HEALTH), ("/robots.txt", ROBOTS)] {
             b.add_with_plan(.Get, path, id, .Discard)?
         }
@@ -191,6 +203,13 @@ pub fn may_call(origin: str, host: str, allowed: Vec<str>) -> bool {
     bare == "localhost" || bare.ends_with(".localhost") || http.is_private(bare) || bare.ends_with(".local") || bare.ends_with(".lan") || bare.ends_with(".ts.net") || (!bare.is_empty() && !bare.contains("."))
 }
 
+/// Whether `host`, as a browser sent it, names this computer or its network. A web site whose name
+/// was made to point here has a public name, so it fails this.
+pub fn is_home_host(host: str) -> bool {
+    if host.is_empty() { return false }
+    may_call("http://$host", "", [])
+}
+
 /// Whether a form on one of our own pages sent this.
 priv fn is_own_form(req: http.Request) -> bool {
     let origin = req.header("Origin") ?? ""
@@ -221,14 +240,14 @@ priv fn preflight(req: http.Request, cfg: autopsy.Settings) -> http.Response {
 
 /// Answers everything that may take time, on its own thread.
 pub layer Desk(cfg: autopsy.Settings, about: About, stop: http.ServerHandle): http.WorkerHandler
-    needs { autopsy.net.Wire, autopsy.Jar, autopsy.Heart, std.sys.Clock, std.tasks.Tasks }
+    needs { autopsy.net.Wire, autopsy.Jar, autopsy.Heart, autopsy.Brain, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
 {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let p = prefs_of(req)
         let query = std.text.from_utf8_lossy(req.query())
         let form = std.text.from_utf8_lossy(req.body_bytes())
-        // Only someone at this computer may stop it.
-        let can_stop = cfg.listen == "127.0.0.1"
+        // Only someone at this computer may stop it or change who writes summaries.
+        let can_stop = cfg.listen == "127.0.0.1" && is_home_host(req.header("Host") ?? "")
         .Reply(match if meta.route_id == http.NO_ROUTE { 0 } else { meta.route_id % ALSO } {
             1 => page(200, autopsy.web.home(p, autopsy.Heart.vitals()))
             2 => {
@@ -236,10 +255,10 @@ pub layer Desk(cfg: autopsy.Settings, about: About, stop: http.ServerHandle): ht
                 let ask = read_ask(raw, p)
                 let as_json = std.text.ascii_lower_str(param(raw, "format")) == "json"
                 if ask.q.is_empty() {
-                    if as_json { shared(guard(http.Response.text(400, "{\"error\":\"No query\"}").with_content_type("application/json")), req, cfg) } else { page(200, autopsy.web.results(ask, autopsy.Found {}, p)) }
+                    if as_json { shared(guard(http.Response.text(400, "{\"error\":\"No query\"}").with_content_type("application/json")), req, cfg) } else { page(200, autopsy.web.results(ask, autopsy.Found {}, p, autopsy.Brain.ai())) }
                 } else {
                     let f = autopsy.search(ask, cfg)
-                    if as_json { shared(json(autopsy.found_json(ask, f)), req, cfg) } else { page(200, autopsy.web.results(ask, f, p)) }
+                    if as_json { shared(json(autopsy.found_json(ask, f)), req, cfg) } else { page(200, autopsy.web.results(ask, f, p, autopsy.Brain.ai())) }
                 }
             },
             3 => {
@@ -247,8 +266,8 @@ pub layer Desk(cfg: autopsy.Settings, about: About, stop: http.ServerHandle): ht
                 json(autopsy.suggest_json(q, autopsy.suggest(q, cfg))).with_content_type("application/x-suggestions+json; charset=utf-8")
             },
             4 => page(200, autopsy.web.engines(p, autopsy.Heart.vitals(), cfg))
-            5 => page(200, autopsy.web.connect(p, here(req), about.program, about.config))
-            6 => page(200, autopsy.web.settings(p, param(query, "saved") == "1", can_stop))
+            5 => page(200, if about.phone { autopsy.web.connect_phone(p) } else { autopsy.web.connect(p, here(req), about.program, about.config) })
+            6 => page(200, autopsy.web.settings(p, param(query, "saved"), can_stop, autopsy.Brain.ai(), about.config, about.phone))
             7 => {
                 if !is_own_form(req) { return .Reply(page(403, autopsy.web.message(p, "Not allowed", "This form was sent from another site."))) }
                 let on = params(form, "on")
@@ -271,7 +290,7 @@ pub layer Desk(cfg: autopsy.Settings, about: About, stop: http.ServerHandle): ht
                 go("/engines")
             },
             9 => {
-                if !can_stop || !is_own_form(req) { return .Reply(page(403, autopsy.web.message(p, "Not allowed", "Autopsy can only be stopped from the computer it runs on."))) }
+                if !can_stop || about.phone || !is_own_form(req) { return .Reply(page(403, autopsy.web.message(p, "Not allowed", "Autopsy can only be stopped from the computer it runs on."))) }
                 stop.shutdown()
                 page(200, autopsy.web.message(p, "Autopsy has stopped", "Start the program again to search."))
             },
@@ -287,6 +306,17 @@ pub layer Desk(cfg: autopsy.Settings, about: About, stop: http.ServerHandle): ht
             },
             11 => shared(guard(http.Response.text(405, "Send MCP messages with POST.\n").with_header("Allow", "POST, OPTIONS")), req, cfg)
             12 => preflight(req, cfg)
+            13 => if is_own_form(req) { json(run_job(form, p)) } else { not_ours() }
+            14 => json(more(query))
+            15 => if is_own_form(req) { autopsy.Brain.stop(param(form, "id")); json("{}") } else { not_ours() }
+            16 => if can_stop && is_own_form(req) { json(list_models(form, cfg)) } else { not_ours() }
+            17 => if can_stop && is_own_form(req) { json(switch_model(form)) } else { not_ours() }
+            18 => {
+                if !can_stop || !is_own_form(req) { return .Reply(page(403, autopsy.web.message(p, "Not allowed", "These settings can only be changed on the computer Autopsy runs on."))) }
+                let new = ai_from(form, autopsy.Brain.ai())
+                autopsy.Brain.change(new)
+                go(if autopsy.config.save_ai(about.config, new) { "/settings?saved=ai#summary" } else { "/settings?saved=ai-not#summary" })
+            },
             _ => guard(http.Response.text(404, "There is no page here.\n"))
         })
     }
@@ -300,6 +330,8 @@ pub fn listen_addr(s: str) -> Option<u32> {
     }
 }
 
+priv fn not_ours() -> http.Response { guard(http.Response.text(403, "{\"error\":\"Not allowed.\"}").with_content_type("application/json")) }
+
 pub fn bind(cfg: autopsy.Settings) -> (http.BoundServer, http.ServerHandle) needs { std.sys.Net } fails { std.sys.IoError } {
     let addr = listen_addr(cfg.listen) ?? http.LOOPBACK
     http.BoundServer.bind(http.ServerConfig {
@@ -310,7 +342,7 @@ pub fn bind(cfg: autopsy.Settings) -> (http.BoundServer, http.ServerHandle) need
 
 /// Serves until the handle says stop, or Ctrl+C when `watch` is set.
 pub fn run(move srv: http.BoundServer, handle: http.ServerHandle, cfg: autopsy.Settings, about: About, watch: bool)
-    needs { autopsy.net.Wire, autopsy.Jar, autopsy.Heart, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks }
+    needs { autopsy.net.Wire, autopsy.Jar, autopsy.Heart, autopsy.Brain, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
     if !watch { return work(move srv, handle, cfg, about, .None)? }
@@ -326,7 +358,7 @@ pub fn run(move srv: http.BoundServer, handle: http.ServerHandle, cfg: autopsy.S
 }
 
 priv fn work(move srv: http.BoundServer, handle: http.ServerHandle, cfg: autopsy.Settings, about: About, signals: Option<view std.sys.SignalWatcher>)
-    needs { autopsy.net.Wire, autopsy.Jar, autopsy.Heart, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks }
+    needs { autopsy.net.Wire, autopsy.Jar, autopsy.Heart, autopsy.Brain, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
     let made = try http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: 128 }, workers: std.num.clamp(cfg.workers, 1, 32) })
@@ -340,6 +372,9 @@ priv fn work(move srv: http.BoundServer, handle: http.ServerHandle, cfg: autopsy
     let ended: Result<(), std.sys.IoError> = provide { http.SseHub.None, Desk(cfg, about, handle) } {
         scope {
             let workers = fork { pool.run() }
+            // Two answers can be written at once, beside the searches.
+            let one = fork { ponder(cfg) }
+            let two = fork { ponder(cfg) }
             let ended: Result<(), std.sys.IoError> = provide { http.WorkerLane.FromPool(pool), Door, http.Ticker.None, http.PipeLane.None } {
                 try {
                     serve_until(move srv, signals)?
@@ -349,13 +384,26 @@ priv fn work(move srv: http.BoundServer, handle: http.ServerHandle, cfg: autopsy
                     why => .Err(std.sys.io(.Invalid, "routes: $why"))
                 }
             }
+            autopsy.Brain.close()
             pool.close()
             workers.join_ok()
+            one.join_ok()
+            two.join_ok()
             ended
         }
     }
     pool.release()
     match ended { .Ok(_) => (), .Err(err) => fail err }
+}
+
+/// Writes AI answers one after another until the server closes.
+priv fn ponder(cfg: autopsy.Settings)
+    needs { autopsy.net.Wire, autopsy.Jar, autopsy.Heart, autopsy.Brain, std.sys.Clock, std.tasks.Tasks }
+{
+    loop {
+        let .Some(w) = autopsy.Brain.next() else { break }
+        autopsy.think(w, cfg)
+    }
 }
 
 priv fn serve_until(move srv: http.BoundServer, signals: Option<view std.sys.SignalWatcher>)

@@ -1,0 +1,185 @@
+/// Autopsy inside a phone app. The app calls these from its own threads:
+///
+///     uint64_t key = autopsy_open(folder, folder_len, port);   // 0: the port is taken
+///     autopsy_serve(key);                                      // returns when it is stopped
+///     autopsy_stop(key);                                       // from any other thread
+///
+///     uint64_t book = autopsy_shield_open(path, path_len);     // the ad blocker's rules for single sites
+///     autopsy_shield_script(book, host, host_len, out, room);  // how long the script for a site is
+///
+/// `folder` is where the settings file goes. The server listens on 127.0.0.1 only, so nothing
+/// outside the phone can reach it.
+namespace autopsy.phone
+
+priv struct Line {
+    /// Listening, but not answering yet. Empty once `autopsy_serve` has it.
+    srv: Option<http.BoundServer>
+    handle: http.ServerHandle
+    cfg: autopsy.Settings
+    file: str
+}
+
+priv const KEY: std.hot.BoxKey<std.sync.Shared<std.sync.Mutex<Line>>> = std.hot.box_key<std.sync.Shared<std.sync.Mutex<Line>>>()
+
+priv fn open_line(folder: str, port: u16) -> Option<std.sync.Shared<std.sync.Mutex<Line>>> needs { std.sys.Fs, std.sys.Net } {
+    let file = "$folder/autopsy.conf"
+    let cfg = autopsy.config.load(file, true).settings
+    // The file cannot open the phone to its network, or move the server away from the app.
+    cfg.listen = "127.0.0.1"
+    cfg.port = port
+    cfg.workers = std.num.min(cfg.workers, 4)
+    let bound = try autopsy.server.bind(cfg)
+    match move bound {
+        .Err(_) => .None
+        .Ok(pair) => {
+            let (srv, handle) = move pair
+            .Some(std.sync.Shared.new_mutex(Line { srv: .Some(move srv), handle: move handle, cfg, file }))
+        }
+    }
+}
+
+/// The server behind `key`, shared, so that stopping it never waits for it.
+priv fn line_of(key: u64, retire: bool) -> Option<std.sync.Shared<std.sync.Mutex<Line>>> needs { std.sys.Clock } {
+    if key == 0 { return .None }
+    for _ in 0..2000u64 {
+        match std.hot.try_box_lease<std.sync.Shared<std.sync.Mutex<Line>>>(key, KEY) {
+            .Claimed { value: pair } => {
+                let (lease, line) = move pair
+                if retire {
+                    std.hot.box_retire(move lease)
+                    return .Some(move line)
+                }
+                let mine = line.share()
+                std.hot.box_restore(move lease, move line)
+                return .Some(move mine)
+            },
+            .Invalid => return .None,
+            // Another thread is copying it at this very moment.
+            .Busy => std.sys.Clock.sleep(std.time.millis(1)),
+        }
+    }
+    .None
+}
+
+priv fn line_drop(move line: std.sync.Shared<std.sync.Mutex<Line>>) needs { std.sys.Net } {
+    std.sync.Shared.release_mutex_with<Line>(move line) { move l =>
+        let Line { srv, handle, .. } = move l
+        match move srv { .Some(s) => s.close(), .None => () }
+        handle.release()
+    }
+}
+
+priv fn take_server(mut l: Line) -> (Option<http.BoundServer>, http.ServerHandle) {
+    (std.mem.replace<Option<http.BoundServer>>(mut l.srv, .None), l.handle.share())
+}
+
+/// Reads the settings and starts listening. 0 means that the port is taken.
+@export("autopsy_open")
+pub fn c_open(folder: [u8], port: u32) -> u64 {
+    provide { std.sys.Host } {
+        std.sys.Process.ignore_sigpipe()
+        let line = open_line(std.text.from_utf8_lossy(folder), (port & 0xffff).to_u16()) ?? { return 0 }
+        match std.hot.try_box_new_shared_with_key<std.sync.Shared<std.sync.Mutex<Line>>>(move line, KEY) {
+            .Ok(key) => key,
+            .Err(back) => {
+                line_drop(move back)
+                0
+            },
+        }
+    }
+}
+
+/// Answers until `autopsy_stop`. 0: stopped as asked. 1: the network failed. 2: not a usable key.
+@export("autopsy_serve")
+pub fn c_serve(key: u64) -> i32 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let line = line_of(key, false) ?? { return 2 }
+        let (cfg, file) = std.sync.Shared.with_mutex(line, { l => (l.cfg.clone(), l.file.clone()) })
+        let code: i32 = try { serve_line(line, cfg, file)? } catch { std.sys.IoError { .. } => 1 }
+        line_drop(move line)
+        if line_of(key, true) is .Some(last) { line_drop(move last) }
+        code
+    }
+}
+
+priv fn serve_line(line: std.sync.Shared<std.sync.Mutex<Line>>, cfg: autopsy.Settings, file: str) -> i32
+    needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    let own = all_roots()
+    provide {
+        http.DnsLookup, http.HostLookup.Cached(60_000_000_000),
+        autopsy.net.Wire.Live(own), autopsy.Jar.Memory, autopsy.Heart.Beating(cfg.cache_mb * 1_000_000), autopsy.Brain.Living(cfg.ai),
+    } {
+        let (srv, handle) = std.sync.Shared.with_mutex(line, { mut l => take_server(mut l) })
+        let code: i32 = match move srv {
+            .None => 2,
+            .Some(s) => {
+                let ended = try autopsy.server.run(move s, handle, cfg, autopsy.server.About { program: "", config: file.clone(), phone: true }, false)
+                match ended { .Ok(_) => 0, .Err(_) => 1 }
+            },
+        }
+        handle.release()
+        code
+    }
+}
+
+/// Asks the server behind `key` to finish. `autopsy_serve` returns soon after.
+@export("autopsy_stop")
+pub fn c_stop(key: u64) {
+    provide { std.sys.Host } {
+        if line_of(key, false) is .Some(line) {
+            std.sync.Shared.with_mutex(line, { l => l.handle.shutdown() })
+            line_drop(move line)
+        }
+    }
+}
+
+priv const SHIELD: std.hot.BoxKey<std.sync.Shared<autopsy.shield.Book>> = std.hot.box_key<std.sync.Shared<autopsy.shield.Book>>()
+
+/// Reads the rules for single sites from `path`. 0: the file is missing or not ours.
+@export("autopsy_shield_open")
+pub fn c_shield_open(path: [u8]) -> u64 {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text(std.text.from_utf8_lossy(path)) ?? { return 0 }
+        let book = autopsy.shield.read(move text) ?? { return 0 }
+        match std.hot.try_box_new_shared_with_key<std.sync.Shared<autopsy.shield.Book>>(std.sync.Shared.new(move book), SHIELD) {
+            .Ok(key) => key,
+            .Err(back) => {
+                std.sync.Shared.release(move back)
+                0
+            },
+        }
+    }
+}
+
+/// Writes the script for `host` into `out` and says how long it is. When that is more than
+/// `out` holds, nothing was written: ask again with more room.
+@export("autopsy_shield_script")
+pub fn c_shield_script(key: u64, host: [u8], mut out: [u8]) -> u64 {
+    provide { std.sys.Host } {
+        let book = book_of(key) ?? { return 0 }
+        let name = std.text.from_utf8_lossy(host)
+        let s = std.sync.Shared.with(book, { b => autopsy.shield.script(b, name) })
+        std.sync.Shared.release(move book)
+        let bytes = std.bytes.of_str(s)
+        if bytes.len() <= out.len() { for i in 0..bytes.len() { out[i] = bytes[i] } }
+        bytes.len()
+    }
+}
+
+priv fn book_of(key: u64) -> Option<std.sync.Shared<autopsy.shield.Book>> needs { std.sys.Clock } {
+    if key == 0 { return .None }
+    for _ in 0..2000u64 {
+        match std.hot.try_box_lease<std.sync.Shared<autopsy.shield.Book>>(key, SHIELD) {
+            .Claimed { value: pair } => {
+                let (lease, book) = move pair
+                let mine = book.share()
+                std.hot.box_restore(move lease, move book)
+                return .Some(move mine)
+            },
+            .Invalid => return .None,
+            .Busy => std.sys.Clock.sleep(std.time.millis(1)),
+        }
+    }
+    .None
+}

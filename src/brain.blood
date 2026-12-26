@@ -1,0 +1,272 @@
+/// The AI summary's settings and its jobs. A job is one answer being written; pages poll it, so a
+/// closed tab or a suspended phone never leaves a connection hanging.
+namespace autopsy
+
+/// Who writes the summaries.
+@derive(Copy, Eq, Show)
+pub enum Maker { Off, Llama, Gemini }
+
+pub fn Maker.slug(m: Maker) -> str { match m { .Off => "off", .Llama => "llama.cpp", .Gemini => "gemini" } }
+
+pub fn Maker.parse(s: str) -> Option<Maker> {
+    match std.text.ascii_lower_str(s.trim()) { "off" | "no" | "" => .Some(.Off), "llama.cpp" | "llama" | "llamacpp" => .Some(.Llama), "gemini" => .Some(.Gemini), _ => .None }
+}
+
+/// The owner's choices for the AI summary. Unlike the rest of the settings they can change while
+/// the server runs.
+@derive(Eq, Show)
+pub struct Ai {
+    pub maker: Maker = .Off
+    /// Whether a search page starts its summary by itself.
+    pub auto: bool = true
+    pub llama_url: str = ""
+    pub llama_key: str = ""
+    pub llama_model: str = ""
+    pub gemini_key: str = ""
+    pub gemini_model: str = ""
+}
+
+/// Whether there is enough here to write a summary.
+pub fn Ai.ready(a: Ai) -> bool {
+    match a.maker { .Off => false, .Llama => !a.llama_url.is_empty(), .Gemini => !a.gemini_key.is_empty() && !a.gemini_model.is_empty() }
+}
+
+pub fn Ai.model(a: Ai) -> str { match a.maker { .Off => "", .Llama => a.llama_model.clone(), .Gemini => a.gemini_model.clone() } }
+
+/// A page the summary may cite. Its number is its place in the list, from 1.
+@derive(Eq, Show)
+pub struct Source { pub url: str, pub title: str }
+
+@derive(Copy, Eq, Show)
+pub enum Stage { Waiting, Reading, Loading, Thinking, Writing, Done, Failed, Stopped }
+
+pub fn Stage.slug(s: Stage) -> str {
+    match s { .Waiting => "waiting", .Reading => "reading", .Loading => "loading", .Thinking => "thinking", .Writing => "writing", .Done => "done", .Failed => "failed", .Stopped => "stopped" }
+}
+
+pub fn Stage.over(s: Stage) -> bool { match s { .Done | .Failed | .Stopped => true, _ => false } }
+
+/// One message to a model: `user` or `assistant`, and its text.
+@derive(Eq, Show)
+pub struct Turn { pub role: str, pub text: str }
+
+/// What a thinker needs to write one answer.
+pub struct Work {
+    pub id: str
+    pub ask: Ask
+    /// A follow-up question, or `""` for the summary of a search.
+    pub say: str = ""
+    pub past: Vec<Turn> = []
+    pub sources: Vec<Source> = []
+}
+
+/// What a page sees of a job.
+pub struct Peek {
+    pub stage: Stage
+    pub piece: str
+    pub at: u64
+    pub note: str
+    pub model: str
+    pub cut: bool
+    pub sources: Vec<Source>
+}
+
+priv struct Job {
+    id: str
+    key: str
+    ask: Ask
+    say: str
+    stage: Stage = .Waiting
+    text: str = ""
+    note: str = ""
+    model: str = ""
+    cut: bool = false
+    past: Vec<Turn> = []
+    /// This job's own question to the model, kept for follow-ups.
+    question: str = ""
+    sources: Vec<Source> = []
+    seen: u64
+    stop: bool = false
+}
+
+/// A page asks every fraction of a second. After this long without one, nobody is reading.
+priv const ABANDONED_NS: u64 = 45_000_000_000
+priv const KEEP_JOBS: u64 = 16
+
+pub shareable service Brain {
+    fn ai() -> Ai
+    fn change(new: Ai)
+    /// Starts a job and returns its id, or the id of the same job from before unless `anew`.
+    fn begin(ask: Ask, say: str, after: str, anew: bool) -> str fails { std.sys.IoError }
+    /// Waits for the next job. `.None` means the server is closing.
+    fn next() -> Option<Work>
+    fn peek(id: str, from: u64) -> Option<Peek>
+    fn stage(id: str, now: Stage, model: str)
+    fn cite(id: str, sources: Vec<Source>, question: str)
+    fn add(id: str, piece: str)
+    fn finish(id: str, last: Stage, note: str, cut: bool)
+    /// Whether someone still wants this answer.
+    fn wanted(id: str) -> bool
+    fn stop(id: str)
+    /// Whether a job other than `except` is using the model right now.
+    fn busy(except: str) -> bool
+    /// The model this program loaded itself, so that it never unloads somebody else's.
+    fn mine() -> str
+    fn set_mine(model: str)
+    fn close()
+}
+
+priv struct Mind {
+    ai: Ai
+    jobs: Vec<Job> = []
+    mine: str = ""
+    closing: bool = false
+}
+
+priv fn mind_new(ai: Ai) -> std.sync.Shared<std.sync.Mutex<Mind>> { std.sync.Shared.new_mutex(Mind { ai: ai.clone() }) }
+
+priv fn mind_drop(move m: std.sync.Shared<std.sync.Mutex<Mind>>) { std.sync.Shared.release_mutex(move m) }
+
+priv fn line_new() -> std.sync.Channel<str> { std.sync.Channel.unbounded<str>() }
+
+priv fn line_drop(move c: std.sync.Channel<str>) { std.sync.Channel.release(move c) }
+
+priv fn job_at(m: Mind, id: str) -> Option<u64> {
+    for i in 0..m.jobs.len() { if m.jobs[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn new_id() -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    let raw = std.sys.Random.bytes(12) catch { _ => fail std.sys.io(.Invalid, "random numbers") }
+    let digits: [u8] = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    for b in raw.view_of() {
+        out.push_byte(digits[(b >> 4).to_u64()])
+        out.push_byte(digits[(b & 15).to_u64()])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Adds a job, or finds the same one from before. The flag tells whether it is new.
+priv fn mind_begin(mut m: Mind, now: u64, id: str, ask: Ask, say: str, after: str, anew: bool) -> (str, bool) {
+    let key = "${m.ai.maker.slug()}|${m.ai.model()}|$after|$say|${ask.key()}"
+    if !anew {
+        for i in 0..m.jobs.len() {
+            if m.jobs[i].key == key && !(m.jobs[i].stage is .Failed | .Stopped) && !m.jobs[i].stop {
+                m.jobs[i].seen = now
+                return (m.jobs[i].id.clone(), false)
+            }
+        }
+    }
+    let job = Job { id: id.clone(), key, ask: ask.clone(), say: say.clone(), seen: now }
+    if job_at(m, after) is .Some(k) {
+        job.past = m.jobs[k].past.clone()
+        job.past.push(Turn { role: "user", text: m.jobs[k].question.clone() })
+        job.past.push(Turn { role: "assistant", text: m.jobs[k].text.clone() })
+        job.sources = m.jobs[k].sources.clone()
+    }
+    while m.jobs.len() >= KEEP_JOBS {
+        let at: Option<u64> = .None
+        for i in 0..m.jobs.len() { if at is .None && m.jobs[i].stage.over() { at = .Some(i) } }
+        let .Some(i) = at else { break }
+        let _ = try m.jobs.remove(i)
+    }
+    m.jobs.push(job)
+    (id.clone(), true)
+}
+
+priv fn mind_busy(m: Mind, except: str) -> bool {
+    for i in 0..m.jobs.len() { if m.jobs[i].id != except && (m.jobs[i].stage is .Loading | .Thinking | .Writing) { return true } }
+    false
+}
+
+priv fn mind_work(m: Mind, id: str) -> Option<Work> {
+    let .Some(i) = job_at(m, id) else { return .None }
+    if m.jobs[i].stop { return .None }
+    .Some(Work { id: id.clone(), ask: m.jobs[i].ask.clone(), say: m.jobs[i].say.clone(), past: m.jobs[i].past.clone(), sources: m.jobs[i].sources.clone() })
+}
+
+priv fn mind_peek(mut m: Mind, now: u64, id: str, from: u64) -> Option<Peek> {
+    let .Some(i) = job_at(m, id) else { return .None }
+    m.jobs[i].seen = now
+    let len = m.jobs[i].text.len()
+    let a = m.jobs[i].text.floor_char_boundary(std.num.min(from, len))
+    .Some(Peek {
+        stage: m.jobs[i].stage, piece: autopsy.net.cut(m.jobs[i].text, a, len), at: len, note: m.jobs[i].note.clone(),
+        model: m.jobs[i].model.clone(), cut: m.jobs[i].cut, sources: m.jobs[i].sources.clone(),
+    })
+}
+
+pub layer Brain.Living(start: Ai): Brain needs { std.sys.Clock, std.sys.Random } {
+    let mind: std.sync.Shared<std.sync.Mutex<Mind>> = mind_new(start)
+    let line: std.sync.Channel<str> = line_new()
+    defer mind_drop(move mind)
+    defer line_drop(move line)
+
+    fn ai() -> Ai { std.sync.Shared.with_mutex(mind, { m => m.ai.clone() }) }
+    fn change(new: Ai) { std.sync.Shared.with_mutex(mind, { mut m => m.ai = new.clone() }) }
+    fn begin(ask: Ask, say: str, after: str, anew: bool) -> str fails { std.sys.IoError } {
+        let now = std.sys.Clock.now()
+        let fresh = new_id()?
+        let (id, new) = std.sync.Shared.with_mutex(mind, { mut m => mind_begin(mut m, now, fresh, ask, say, after, anew) })
+        if new { let _ = line.try_send(id.clone()) }
+        id
+    }
+    fn next() -> Option<Work> {
+        loop {
+            let got = try line.recv()
+            let .Ok(id) = move got else { return .None }
+            let work = std.sync.Shared.with_mutex(mind, { m => mind_work(m, id) })
+            if work is .Some(_) { return work }
+        }
+    }
+    fn peek(id: str, from: u64) -> Option<Peek> {
+        let now = std.sys.Clock.now()
+        std.sync.Shared.with_mutex(mind, { mut m => mind_peek(mut m, now, id, from) })
+    }
+    fn stage(id: str, now: Stage, model: str) {
+        std.sync.Shared.with_mutex(mind, { mut m =>
+            if job_at(m, id) is .Some(i) && !m.jobs[i].stage.over() {
+                m.jobs[i].stage = now
+                if !model.is_empty() { m.jobs[i].model = model.clone() }
+            }
+        })
+    }
+    fn cite(id: str, sources: Vec<Source>, question: str) {
+        std.sync.Shared.with_mutex(mind, { mut m =>
+            if job_at(m, id) is .Some(i) {
+                m.jobs[i].sources = sources.clone()
+                m.jobs[i].question = question.clone()
+            }
+        })
+    }
+    fn add(id: str, piece: str) {
+        std.sync.Shared.with_mutex(mind, { mut m => if job_at(m, id) is .Some(i) && m.jobs[i].text.len() < 200_000 { m.jobs[i].text.push(piece) } })
+    }
+    fn finish(id: str, last: Stage, note: str, cut: bool) {
+        std.sync.Shared.with_mutex(mind, { mut m =>
+            if job_at(m, id) is .Some(i) && !m.jobs[i].stage.over() {
+                m.jobs[i].stage = last
+                m.jobs[i].note = note.clone()
+                m.jobs[i].cut = cut
+            }
+        })
+    }
+    fn wanted(id: str) -> bool {
+        let now = std.sys.Clock.now()
+        std.sync.Shared.with_mutex(mind, { m =>
+            match job_at(m, id) {
+                .Some(i) => !m.closing && !m.jobs[i].stop && now - std.num.min(m.jobs[i].seen, now) < ABANDONED_NS
+                .None => false
+            }
+        })
+    }
+    fn stop(id: str) { std.sync.Shared.with_mutex(mind, { mut m => if job_at(m, id) is .Some(i) { m.jobs[i].stop = true; if m.jobs[i].stage is .Waiting { m.jobs[i].stage = .Stopped } } }) }
+    fn busy(except: str) -> bool { std.sync.Shared.with_mutex(mind, { m => mind_busy(m, except) }) }
+    fn mine() -> str { std.sync.Shared.with_mutex(mind, { m => m.mine.clone() }) }
+    fn set_mine(model: str) { std.sync.Shared.with_mutex(mind, { mut m => m.mine = model.clone() }) }
+    fn close() {
+        std.sync.Shared.with_mutex(mind, { mut m => m.closing = true })
+        std.sync.Channel.close(line)
+    }
+}

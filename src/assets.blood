@@ -57,7 +57,7 @@ button,select,input,textarea{font:inherit;color:inherit}
 .ideas li[aria-selected=true],.ideas li:hover{background:var(--artery);color:#fff}
 
 /* Home: a settled sample. Plasma on top, the pale line, red cells below. */
-.home{min-height:100vh;display:grid;grid-template:44vh auto/minmax(0,1fr);background:var(--cells);color:#f5e3dc}
+.home{min-height:100vh;min-height:100svh;display:grid;grid-template:44vh auto/minmax(0,1fr);background:var(--cells);color:#f5e3dc}
 .home .plasma{background:var(--plasma);border-bottom:12px solid var(--buffy);padding:0 max(24px,calc(50vw - 380px)) 52px;display:flex;flex-direction:column;justify-content:flex-end;position:relative}
 .home .plasma nav{position:absolute;top:18px;right:max(24px,calc(50vw - 380px));display:flex;gap:22px}
 .home .plasma nav a{color:#2a0508;font-weight:600;text-decoration:none}
@@ -155,6 +155,65 @@ button,select,input,textarea{font:inherit;color:inherit}
 .checks label{display:flex;gap:9px;align-items:center}
 input[type=checkbox]{width:18px;height:18px;accent-color:var(--artery)}
 .actions{display:flex;flex-wrap:wrap;gap:14px;margin-top:22px}
+/* The AI summary. It sits on the page like the results do; only its question box has an edge. */
+.ai{max-width:700px;margin:0 0 34px;overflow-wrap:anywhere}
+.ai header{display:flex;align-items:center;gap:10px;font-weight:600;margin-bottom:12px}
+.ai header svg{width:26px;height:26px;flex:none}
+.ai header span{white-space:nowrap}
+.ai header .model{margin-left:auto;font-weight:400;font-size:13px;color:var(--soft);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ai .said{font-size:17.5px;line-height:1.62}
+.ai .said>*+*{margin-top:12px}
+.ai .said ul{list-style:none;padding:0;display:grid;gap:9px}
+.ai .said li{position:relative;padding-inline-start:26px}
+.ai .said li::before{content:"";position:absolute;inset-inline-start:6px;top:.68em;width:7px;height:7px;border-radius:50%;background:var(--ink)}
+.ai .cite{display:inline-flex;align-items:center;gap:6px;max-width:230px;background:var(--panel);color:var(--host);border:0;border-radius:14px;padding-block:1px;padding-inline:3px 10px;margin:0 3px;font-size:13px;line-height:22px;text-decoration:none;vertical-align:baseline;cursor:pointer;unicode-bidi:isolate}
+.ai .cite:hover{background:var(--line)}
+.ai .cite b{font-weight:400;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ai .face{flex:none;width:20px;height:20px;border-radius:50%;overflow:hidden;display:inline-grid;place-items:center;background:var(--artery);color:#fff;font-size:11px;font-weight:600;line-height:1}
+.ai .face img{width:20px;height:20px;background:#fff;object-fit:cover}
+.ai .wait{color:var(--soft);display:flex;align-items:center;gap:10px}
+.ai .wait::before{content:"";width:11px;height:11px;border-radius:50%;background:var(--artery);animation:beat 1.1s infinite}
+@keyframes beat{0%,60%,100%{transform:scale(1)}15%{transform:scale(1.55)}30%{transform:scale(1)}42%{transform:scale(1.3)}}
+.ai .small-print{font-size:13.5px;color:var(--soft);margin-top:12px}
+.ai .row{display:flex;align-items:center;gap:4px;margin-top:8px;flex-wrap:wrap}
+.ai .tool{width:40px;height:40px;border:0;background:none;border-radius:50%;display:grid;place-items:center;cursor:pointer;color:var(--ink)}
+.ai .tool:hover{background:var(--panel)}
+.ai .tool svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.ai .tool.did{color:var(--good)}
+.ai .pile{display:inline-flex;align-items:center;border:0;background:none;cursor:pointer;padding:8px;margin-inline-start:8px;color:var(--ink);border-radius:20px}
+.ai .pile:hover{background:var(--panel)}
+.ai .pile .face{width:24px;height:24px;border:2px solid var(--bg);box-sizing:content-box;margin-inline-end:-9px}
+.ai .pile .face img{width:24px;height:24px}
+.ai .pile span:last-child{margin-inline-start:15px;font-size:14px}
+.ai .list{list-style:none;padding:0;margin:8px 0 0;display:grid;gap:7px;font-size:14.5px}
+.ai .list a{display:flex;gap:9px;align-items:center;color:var(--ink);text-decoration:none}
+.ai .list a:hover b{text-decoration:underline}
+.ai .list b{font-weight:400;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.ai .list small{color:var(--soft);flex:none;margin-inline-start:auto;font-size:13px}
+.ai .you{margin:22px 0 12px;font-weight:600;font-size:17.5px;border-inline-start:4px solid var(--artery);padding-inline-start:12px}
+.ai .askbox{display:flex;align-items:center;margin-top:12px;background:var(--panel);border:1px solid var(--line);border-radius:22px;height:44px;padding-inline:16px 5px}
+.ai .askbox:focus-within{border-color:var(--focus);box-shadow:0 0 0 1px var(--focus)}
+.ai .askbox input{flex:1;min-width:0;border:0;background:none;outline:0;font-size:16px;color:var(--ink);padding:0}
+.ai .askbox input::placeholder{color:var(--soft);opacity:1}
+.ai .askbox button{width:34px;height:34px;border:0;border-radius:50%;background:var(--artery);color:#fff;display:grid;place-items:center;cursor:pointer;flex:none}
+.ai .askbox button:disabled{background:none;color:var(--soft);cursor:default}
+.ai .askbox svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.ai[dir=rtl] .askbox svg{transform:scaleX(-1)}
+.ai .begin{border:1px solid var(--line);background:var(--panel);color:var(--ink);border-radius:22px;height:44px;padding:0 18px;cursor:pointer;display:inline-flex;gap:9px;align-items:center;font-weight:600}
+.ai .begin svg{width:22px;height:22px}
+.ai .again{border:0;background:none;color:var(--title);text-decoration:underline;cursor:pointer;padding:0;margin-inline-start:8px}
+.ai[dir=rtl] header .model{margin-left:0;margin-right:auto}
+:lang(ar){font-family:"SF Arabic","Segoe UI","Noto Sans Arabic","Noto Naskh Arabic",Tahoma,system-ui,sans-serif}
+.ai:lang(ar) .said{line-height:1.85}
+.set input:not([type=checkbox]){background:var(--field);border:2px solid var(--line);border-radius:4px;padding:7px 10px;width:100%;max-width:420px;font-size:16px}
+.set .inline{display:flex;gap:9px;align-items:center;margin-top:8px;font-size:14.5px}
+.set .pick{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.set .pick select{max-width:420px;width:100%}
+.small{border:2px solid var(--line);background:none;border-radius:4px;padding:5px 12px;cursor:pointer}
+.small:disabled{opacity:.6;cursor:default}
+.page p.hint{color:var(--soft);font-size:14.5px;margin-top:0}
+.page p.hint.bad{color:var(--bad)}
+.page h3{font-size:18px;margin:26px 0 6px}
 @media (max-width:860px){
   .wrap{grid-template-columns:minmax(0,1fr)}
   .side{order:3}
@@ -248,5 +307,316 @@ pub const SCRIPT: str = r##""use strict";
     else if (e.key === "Escape") { box.value = typed; hide(); }
   });
   box.addEventListener("blur", hide);
+})();
+// The AI summary: starts a job on the server, asks for what is new, and draws it.
+(() => {
+  const root = document.querySelector("section.ai");
+  if (!root) return;
+  const words = root.lang === "ar" ? {
+    title: "ملخص ذكي", begin: "لخّص النتائج", waiting: "لحظة", reading: "أقرأ النتائج الأولى", loading: "جارٍ تحميل النموذج",
+    thinking: "أفكّر", check: "قد يخطئ الذكاء الاصطناعي، فراجع المصادر.", cut: "توقفت الإجابة قبل أن تكتمل.", copy: "نسخ", share: "مشاركة", again: "إعادة الكتابة",
+    retry: "حاول مرة أخرى", ask: "اسأل أي شيء", send: "إرسال", sources: "المصادر", lost: "انقطع الاتصال بـ Autopsy.", stop: "إيقاف", stopped: "توقفت الكتابة.",
+  } : {
+    title: "AI summary", begin: "Summarise these results", waiting: "One moment", reading: "Reading the first results", loading: "Loading the model",
+    thinking: "Thinking", check: "AI can be wrong, so check the sources.", cut: "The answer stopped before its end.", copy: "Copy", share: "Share", again: "Write it again",
+    retry: "Try again", ask: "Ask anything", send: "Send", sources: "Sources", lost: "The connection to Autopsy was lost.", stop: "Stop", stopped: "Stopped.",
+  };
+  const el = (tag, cls, ...kids) => { const n = document.createElement(tag); if (cls) n.className = cls; n.append(...kids); return n; };
+  const pic = (body, box) => { const t = document.createElement("template"); t.innerHTML = `<svg viewBox="0 0 ${box || 24} ${box || 24}" aria-hidden="true">${body}</svg>`; return t.content.firstChild; };
+  const drop = () => pic('<path d="M16 2C12 9 6 14 6 20a10 10 0 0 0 20 0C26 14 20 9 16 2Z" fill="#d3122f"/><path d="M16 12c.8 4.2 2.8 6.2 7 7-4.2.8-6.200 2.800-7 7-.8-4.200-2.800-6.200-7-7 4.200-.8 6.200-2.800 7-7Z" fill="#ffe9d6"/>', 32);
+  const icons = {
+    copy: '<rect x="8" y="4" width="12" height="13" rx="2"/><path d="M16 17v1a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h2"/>',
+    share: '<circle cx="6" cy="12" r="2.500"/><circle cx="17" cy="6" r="2.500"/><circle cx="17" cy="18" r="2.500"/><path d="m8.300 10.800 6.500-3.600M8.300 13.200l6.500 3.600"/>',
+    again: '<path d="M19 12a7 7 0 1 1-2.100-5"/><path d="M19 3v5h-5"/>', stop: '<rect x="6.500" y="6.500" width="11" height="11" rx="1.500"/>',
+    send: '<path d="M5 12h14M13 6l6 6-6 6"/>',
+  };
+  const tool = (name, act) => { const b = el("button", "tool", pic(icons[name])); b.type = "button"; b.title = words[name]; b.setAttribute("aria-label", words[name]); b.addEventListener("click", () => act(b)); return b; };
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const post = (path, form) => fetch(path, { method: "POST", body: new URLSearchParams(form) }).then(r => r.json());
+
+  // "en.wikipedia.org" is "Wikipedia" to people, and "bbc.co.uk" is "BBC".
+  const site = host => {
+    const p = host.split(".");
+    if (p.length < 2 || /^[\d.]+$/.test(host)) return host;
+    const at = p.length > 2 && p[p.length - 1].length === 2 && /^(com?|org|net|gov|edu|ac)$/.test(p[p.length - 2]) ? p.length - 3 : p.length - 2;
+    const n = p[at];
+    return n.length < 4 ? n.toUpperCase() : n[0].toUpperCase() + n.slice(1);
+  };
+  const face = s => {
+    const f = el("span", "face", site(s.host)[0] || "?");
+    f.setAttribute("aria-hidden", "true");
+    if (root.dataset.icons === "1") {
+      const i = new Image();
+      i.referrerPolicy = "no-referrer"; i.alt = ""; i.loading = "lazy";
+      i.addEventListener("load", () => { if (i.naturalWidth > 1) f.replaceChildren(i); });
+      i.src = "https://" + s.host + "/favicon.ico";
+      // It has to be in the page to load.
+      i.style.cssText = "position:absolute;opacity:0;width:1px;height:1px"; f.append(i);
+      i.addEventListener("load", () => i.removeAttribute("style"));
+      i.addEventListener("error", () => i.remove());
+    }
+    return f;
+  };
+  const link = (a, s) => { a.href = s.url; a.title = s.title || s.host; a.rel = "noopener noreferrer"; if (root.dataset.tab === "1") a.target = "_blank"; return a; };
+
+  const talk = el("div", "talk");
+  const model = el("span", "model");
+  model.dir = "ltr";
+  let last = null, running = null;
+
+  // One run of citations becomes one label: the first site, and how many more.
+  const label = (nums, block) => {
+    const list = nums.map(n => block.sources[n - 1]).filter(Boolean);
+    if (!list.length) return null;
+    const name = site(list[0].host) + (list.length > 1 ? " +" + (list.length - 1) : "");
+    if (list.length === 1) return link(el("a", "cite", face(list[0]), el("b", "", name)), list[0]);
+    const b = el("button", "cite", face(list[0]), el("b", "", name));
+    b.type = "button"; b.title = list.map(s => s.title || s.host).join("\n");
+    b.addEventListener("click", () => block.open(list));
+    return b;
+  };
+  // Draws the few marks a model uses. Everything goes in as text, never as HTML.
+  const inline = (into, text, block) => {
+    const re = /\*\*(.+?)\*\*|((?:\s*[\[【]\s*\d+(?:\s*[,،]\s*\d+)*\s*[\]】])+)/g;
+    let at = 0, m;
+    while ((m = re.exec(text))) {
+      if (m.index > at) into.append(text.slice(at, m.index));
+      if (m[1]) { const b = el("b"); inline(b, m[1], block); into.append(b); }
+      else { const nums = [...new Set((m[2].match(/\d+/g) || []).map(Number))]; const c = label(nums, block); if (c) into.append(" ", c); }
+      at = re.lastIndex;
+    }
+    if (at < text.length) into.append(text.slice(at));
+  };
+  const draw = (block, over) => {
+    // While it is still coming, a mark that is not finished yet stays out of sight.
+    let text = block.text;
+    if (!over) text = text.replace(/[\[【][\d\s,،]*$/, "").replace(/\*+$/, "");
+    // The source follows the full stop, so the sentence ends where the eye expects it.
+    text = text.replace(/[ \t]*((?:[\[【][\d\s,،]+[\]】][ \t]*)+)([.,;:!?،؛؟。])(?!\d)/g, "$2 $1");
+    const parts = [];
+    let list = null;
+    for (const raw of text.split("\n")) {
+      const line = raw.trim();
+      if (!line || /^(-{3,}|\*{3,})$/.test(line)) { continue; }
+      const item = /^(?:[-*•‣]|\d+[.)])\s+(.*)$/.exec(line);
+      const node = el(item ? "li" : "p");
+      let body = item ? item[1] : line.replace(/^#+\s*/, "");
+      if (!over && (body.match(/\*\*/g) || []).length % 2) body += "**";
+      node.dir = "auto";
+      inline(node, body, block);
+      if (item) { if (!list) { list = el("ul"); parts.push(list); } list.append(node); } else { list = null; parts.push(node); }
+    }
+    block.said.replaceChildren(...parts);
+  };
+  const plain = t => t.replace(/\s*[\[【]\s*\d+(?:\s*[,،]\s*\d+)*\s*[\]】]/g, "").replace(/\*\*/g, "").trim();
+  const copy = async t => {
+    try { await navigator.clipboard.writeText(t); return true; } catch { /* Not every browser allows it here. */ }
+    const box = el("textarea"); box.value = t; box.style.cssText = "position:fixed;opacity:0"; document.body.append(box); box.select();
+    let ok = false; try { ok = document.execCommand("copy"); } catch { ok = false; }
+    box.remove(); return ok;
+  };
+
+  const make = say => {
+    const block = { text: "", sources: [], id: "", say, said: el("div", "said"), foot: el("div", "foot"), list: el("ul", "list") };
+    block.list.hidden = true;
+    block.node = el("div", "block", ...(say ? [Object.assign(el("p", "you", say), { dir: "auto" })] : []), block.said, block.foot, block.list);
+    block.said.setAttribute("aria-live", "polite");
+    block.open = list => {
+      const same = !block.list.hidden && block.shown === list.length + list[0].url;
+      block.list.hidden = same; block.shown = list.length + list[0].url;
+      block.list.replaceChildren(...list.map(s => {
+        const t = el("b", "", s.title || s.host); t.dir = "auto";
+        return el("li", "", link(el("a", "", face(s), t, el("small", "", s.host)), s));
+      }));
+    };
+    return block;
+  };
+  const cited = block => {
+    const nums = [...new Set((block.text.match(/[\[【][\d\s,،]+[\]】]/g) || []).join(" ").match(/\d+/g) || [])].map(Number);
+    const list = nums.map(n => block.sources[n - 1]).filter(Boolean);
+    return list.length ? list : block.sources.slice(0, 4);
+  };
+  const finish = (block, j) => {
+    draw(block, true);
+    const list = cited(block), foot = [];
+    if (j.cut) foot.push(el("p", "small-print", words.cut));
+    foot.push(el("p", "small-print", words.check));
+    const row = el("div", "row", tool("copy", async b => { if (await copy(plain(block.text))) { b.classList.add("did"); setTimeout(() => b.classList.remove("did"), 1200); } }));
+    if (navigator.share) row.append(tool("share", () => navigator.share({ text: plain(block.text) }).catch(() => {})));
+    row.append(tool("again", () => { if (!running) run(block, true); }));
+    if (list.length) {
+      const pile = el("button", "pile", ...list.slice(0, 3).map(face), el("span", "", list.length > 3 ? "+" + (list.length - 3) : words.sources));
+      pile.type = "button"; pile.setAttribute("aria-label", words.sources);
+      pile.addEventListener("click", () => block.open(list));
+      row.append(pile);
+    }
+    foot.push(row);
+    block.foot.replaceChildren(...foot);
+    box.hidden = false;
+  };
+  const failed = (block, text) => {
+    if (block.text) draw(block, true); else block.said.replaceChildren();
+    const b = el("button", "again", words.retry); b.type = "button"; b.addEventListener("click", () => { if (!running) run(block, true); });
+    const p = el("p", "small-print", text, " ", b); p.dir = "auto";
+    block.foot.replaceChildren(p);
+    box.hidden = !last;
+  };
+  const state = (block, j) => {
+    let s = words[j.stage] || words.waiting;
+    if (block.shownState === s + j.model) return;
+    block.shownState = s + j.model;
+    const p = el("p", "wait", s, tool("stop", () => { post("/ai/stop", { id: block.id }).catch(() => {}); }));
+    block.foot.replaceChildren(p);
+  };
+
+  async function run(block, anew) {
+    running = block; send.disabled = true;
+    Object.assign(block, { text: "", sources: [], shownState: "" });
+    block.said.replaceChildren(); block.list.hidden = true;
+    state(block, { stage: "waiting", model: "" });
+    try {
+      const got = await post("/ai/run", { search: root.dataset.search, say: block.say, after: block.after || "", anew: anew ? "1" : "" });
+      if (got.error) { failed(block, got.error); return; }
+      block.id = got.id;
+      let at = 0, misses = 0;
+      for (;;) {
+        let j;
+        try {
+          const r = await fetch(`/ai/more?id=${block.id}&from=${at}&have=${block.sources.length}`);
+          j = await r.json(); misses = 0;
+        } catch (e) {
+          // A phone that slept needs a moment to wake the server up.
+          if (++misses > 8) throw e;
+          await sleep(700); continue;
+        }
+        if (j.stage === "gone") {
+          // On a phone the server starts afresh after a long sleep. The first summary is then written again.
+          if (block.say || block.fresh) { failed(block, words.lost); return; }
+          block.fresh = true;
+          return await run(block, anew);
+        }
+        if (j.sources) block.sources = j.sources;
+        if (j.model) model.textContent = j.model.split("/").pop();
+        if (j.piece) { block.text += j.piece; draw(block, false); }
+        at = j.at;
+        if (j.stage === "done") { last = block; finish(block, j); return; }
+        if (j.stage === "failed") { failed(block, j.note); return; }
+        if (j.stage === "stopped") { failed(block, words.stopped); return; }
+        if (j.stage !== "writing") state(block, j);
+        else if (block.shownState !== "w") { block.shownState = "w"; block.foot.replaceChildren(el("div", "row", tool("stop", () => { post("/ai/stop", { id: block.id }).catch(() => {}); }))); }
+        await sleep(j.stage === "writing" ? 120 : 260);
+      }
+    } catch { failed(block, words.lost); }
+    finally { running = null; send.disabled = !field.value.trim(); }
+  }
+
+  const field = el("input"); field.type = "text"; field.placeholder = words.ask; field.setAttribute("aria-label", words.ask); field.maxLength = 500; field.enterKeyHint = "send"; field.autocomplete = "off";
+  const send = el("button", "", pic(icons.send)); send.setAttribute("aria-label", words.send); send.title = words.send; send.disabled = true;
+  const box = el("form", "askbox", field, send); box.hidden = true;
+  const turn = () => { field.dir = field.value ? "auto" : root.dir; };
+  field.addEventListener("input", () => { turn(); send.disabled = !!running || !field.value.trim(); });
+  box.addEventListener("submit", e => {
+    e.preventDefault();
+    const say = field.value.trim();
+    if (!say || running) return;
+    field.value = ""; turn(); field.blur();
+    const next = make(say); next.after = last ? last.id : "";
+    talk.append(next.node);
+    run(next, false);
+    next.node.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  });
+  turn();
+
+  const first = make("");
+  const start = () => { root.replaceChildren(el("header", "", drop(), el("span", "", words.title), model), talk, box); talk.append(first.node); run(first, false); };
+  if (root.dataset.start === "auto") start();
+  else { const b = el("button", "begin", drop(), words.begin); b.type = "button"; b.addEventListener("click", start); root.append(b); }
+  root.hidden = false;
+})();
+
+// The AI part of the settings page.
+(() => {
+  const form = document.getElementById("ai-form");
+  if (!form) return;
+  const maker = form.elements.maker;
+  const show = () => { for (const d of form.querySelectorAll("[data-maker]")) d.hidden = d.dataset.maker !== maker.value; };
+  const states = { loaded: "loaded", sleeping: "loaded, sleeping", unloaded: "not loaded", loading: "loading", failed: "failed to load", downloading: "downloading", incomplete: "download incomplete" };
+  const size = n => n.toLocaleString("en-US");
+  const post = async (path, more) => {
+    const f = new URLSearchParams(new FormData(form));
+    for (const k in more) f.set(k, more[k]);
+    const r = await fetch(path, { method: "POST", body: f });
+    return r.json();
+  };
+  for (const b of form.querySelectorAll("[data-list]")) {
+    const who = b.dataset.list, hint = document.getElementById(who + "-hint"), calm = [...hint.childNodes];
+    const spot = b.parentNode;
+    let list = null, models = [], can = false, busy = false;
+    const say = (t, bad) => { hint.classList.toggle("bad", !!bad); if (t) hint.textContent = t; else hint.replaceChildren(...calm); };
+    const flip = document.createElement("button");
+    flip.type = "button"; flip.className = "small"; flip.hidden = true;
+    const up = m => m && (m.state === "loaded" || m.state === "sleeping");
+    const refresh = () => {
+      const m = models.find(x => x.id === list.value);
+      flip.hidden = !can || !m; flip.disabled = busy;
+      flip.textContent = up(m) ? "Unload" : "Load now";
+      if (busy) return;
+      if (!m) say("");
+      else if (m.context) say(who === "llama" ? `This model can use ${size(m.context)} tokens per request. Your llama-server decides that, and Autopsy stays inside it.` : `This model reads up to ${size(m.context)} tokens. Your searches and the text of the first results are sent to Google.`);
+      else say(up(m) ? "" : "The context size shows here once the model is loaded. It is loaded by itself when a summary needs it.");
+    };
+    const fill = j => {
+      models = j.models; can = j.switch;
+      for (const m of models) if (/^(\/|[A-Za-z]:\\)/.test(m.label)) m.label = m.label.split(/[\/\\]/).pop();
+      const now = (list || form.elements[who + "_model"]).value;
+      if (!list) {
+        list = document.createElement("select");
+        list.name = who + "_model"; list.id = who + "_model";
+        list.addEventListener("change", refresh);
+        spot.querySelector("input").replaceWith(list);
+        b.textContent = "Refresh"; spot.append(flip);
+      }
+      const opts = models.map(m => new Option(who !== "llama" || !can || m.state === "unloaded" ? m.label : up(m) ? "✓ " + m.label : `${m.label} (${states[m.state] || m.state})`, m.id));
+      if (now && !models.some(m => m.id === now)) opts.unshift(new Option(now + " (not found)", now));
+      list.replaceChildren(...opts);
+      const pick = now || (models.find(up) || models.find(m => /flash/.test(m.id)) || models[0] || {}).id;
+      if (pick) list.value = pick;
+      refresh();
+    };
+    const load = async quiet => {
+      if (!quiet) say("Asking for the list");
+      b.disabled = true;
+      try {
+        const j = await post("/ai/models", { maker: who === "llama" ? "llama.cpp" : "gemini" });
+        if (j.error) { say(j.error, true); return false; }
+        if (!j.models.length) { say("There are no models to choose from.", true); return false; }
+        fill(j); return true;
+      } catch { say("Autopsy does not answer.", true); return false; }
+      finally { b.disabled = false; }
+    };
+    flip.addEventListener("click", async () => {
+      const id = list.value, m = models.find(x => x.id === id), off = up(m);
+      busy = true; refresh(); say(off ? "Unloading" : "Loading. Large models can take minutes.");
+      try {
+        const j = await post("/ai/switch", { id, do: off ? "unload" : "load" });
+        if (j.error) { busy = false; refresh(); say(j.error, true); return; }
+        for (let i = 0; i < 900; i++) {
+          await new Promise(r => setTimeout(r, 1000));
+          if (!await load(true)) break;
+          const n = models.find(x => x.id === id);
+          if (!n || (off ? !up(n) : up(n))) break;
+          if (!off && (n.state === "failed" || n.state === "unloaded")) { busy = false; refresh(); say("llama-server could not load this model. If its memory is full, unload another model first.", true); return; }
+          say(off ? "Unloading" : "Loading. Large models can take minutes.");
+        }
+      } catch { say("Autopsy does not answer.", true); busy = false; return; }
+      busy = false; refresh();
+    });
+    b.hidden = false;
+    b.addEventListener("click", () => load(false));
+    const has = who === "llama" ? form.elements.llama_url.value : form.elements.gemini_key.placeholder;
+    if (has && maker.value === (who === "llama" ? "llama.cpp" : "gemini")) load(true);
+  }
+  maker.addEventListener("change", show);
+  show();
 })();
 "##

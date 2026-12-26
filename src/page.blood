@@ -57,14 +57,14 @@ priv fn walk(d: autopsy.dom.Dom, root: u64, mut out: str) {
 }
 
 /// Reads `url` for an AI: `count` bytes of text starting at `from`.
-pub fn read_page(url: str, from: u64, count: u64, cfg: Settings) -> Page
-    needs { autopsy.net.Wire } fails { Failed }
+pub fn read_page(url: str, from: u64, count: u64, cfg: Settings, limit_ms: u64) -> Page
+    needs { autopsy.net.Wire, std.sys.Clock } fails { Failed }
 {
     if !is_web_url(url) { fail Failed { why: .Changed, detail: "that is not a web address" } }
     let routes = cfg.routes()
     let last = Failed { why: .Network, detail: "no route" }
     for r in routes {
-        match (try fetch_text(url, r)) {
+        match (try fetch_text(url, r, limit_ms)) {
             .Ok(p) => {
                 let total = p.text.len()
                 let a = p.text.floor_char_boundary(std.num.min(from, total))
@@ -81,13 +81,16 @@ pub fn read_page(url: str, from: u64, count: u64, cfg: Settings) -> Page
     fail last
 }
 
-priv fn fetch_text(start: str, route: autopsy.net.Route) -> Page needs { autopsy.net.Wire } fails { Failed } {
+priv fn fetch_text(start: str, route: autopsy.net.Route, limit_ms: u64) -> Page needs { autopsy.net.Wire, std.sys.Clock } fails { Failed } {
+    let began = std.sys.Clock.now()
     let url = start.clone()
     let hash = url.find("#") ?? url.len()
     url = autopsy.net.cut(url, 0, hash)
     for _ in 0..6u64 {
+        let spent = (std.sys.Clock.now() - began) / 1_000_000
+        if spent >= limit_ms { fail Failed { why: .Timeout, detail: "the page took too long" } }
         let call = autopsy.net.Call {
-            url: url.clone(), timeout_ms: 12_000, max_bytes: 4_000_000,
+            url: url.clone(), timeout_ms: limit_ms - spent, max_bytes: 4_000_000,
             headers: "User-Agent: $BROWSER\r\nAccept: text/html,application/xhtml+xml,text/plain;q=0.9,application/json;q=0.8,*/*;q=0.1\r\nAccept-Language: en-US,en;q=0.7\r\n",
         }
         let a = autopsy.net.Wire.send(call, route) catch { e => fail from_net(e) }

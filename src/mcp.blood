@@ -152,11 +152,11 @@ pub fn empty_note(f: autopsy.Found) -> str {
     "Nothing found. Try fewer or different words."
 }
 
-priv fn call_read(m: std.json.Value, cfg: autopsy.Settings) -> (str, bool) needs { autopsy.net.Wire } {
+priv fn call_read(m: std.json.Value, cfg: autopsy.Settings) -> (str, bool) needs { autopsy.net.Wire, std.sys.Clock } {
     let url = arg(m, "url").trim()
     let from = arg_number(m, "start", 0, 0, 50_000_000)
     let count = arg_number(m, "max_chars", 8000, 500, 40_000)
-    let p = autopsy.read_page(url, from, count, cfg) catch { e => return ("Could not read ${autopsy.clip(url, 200)}: ${e.why.words()} (${e.detail}).", true) }
+    let p = autopsy.read_page(url, from, count, cfg, 12_000) catch { e => return ("Could not read ${autopsy.clip(url, 200)}: ${e.why.words()} (${e.detail}).", true) }
     let out = std.bytes.Bytes.new()
     out.push_str("{\"url\":")
     autopsy.js(mut out, p.url)

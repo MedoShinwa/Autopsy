@@ -60,9 +60,10 @@ pub fn main() -> u8 fails { std.sys.IoError } {
     let ready = provide { std.sys.Host } { prepare()? }
     if ready.exit is .Some(code) { return code }
     let cfg: view Settings = ready.settings
+    let own_roots: Vec<Vec<u8>> = []
     provide {
         std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.HostLookup.Cached(600_000_000_000),
-        autopsy.net.Wire.Live, Jar.Memory, Heart.Beating(cfg.cache_mb * 1_000_000),
+        autopsy.net.Wire.Live(own_roots), Jar.Memory, Heart.Beating(cfg.cache_mb * 1_000_000), Brain.Living(cfg.ai),
         std.Unsafe, autopsy.windows.Win, autopsy.windows.Own,
     } {
         // Windows starts the app and the command line program from the same code.
@@ -145,7 +146,8 @@ priv fn already_running(cfg: Settings) -> bool needs { std.sys.Net, std.sys.Poll
     let sent: Option<()> = try sock.write_all(std.bytes.of_str("GET /icon.svg HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"), until)
     if sent is .Some(_) { while rx.len() < 4000 { if (sock.read(mut rx, 4096, until) ?? 0) == 0 { break } } }
     sock.close_before(0)
-    std.text.from_utf8_lossy(rx.view_of()).contains("#d3122f")
+    // Nothing else draws this icon.
+    std.text.from_utf8_lossy(rx.view_of()).contains(autopsy.web.ICON_SVG)
 }
 
 priv fn open_browser(url: str) needs { std.sys.Process, autopsy.windows.Win } {
@@ -161,7 +163,7 @@ priv fn open_browser(url: str) needs { std.sys.Process, autopsy.windows.Win } {
 }
 
 priv fn serve(browser: bool, cfg: Settings, about: autopsy.server.About) -> u8
-    needs { autopsy.net.Wire, Jar, Heart, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, autopsy.windows.Win }
+    needs { autopsy.net.Wire, Jar, Heart, Brain, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, autopsy.windows.Win }
 {
     let url = local_url(cfg)
     let bound = try autopsy.server.bind(cfg)
@@ -193,7 +195,7 @@ priv fn serve(browser: bool, cfg: Settings, about: autopsy.server.About) -> u8
 
 /// The Windows app: the server with a window, a taskbar button and an icon by the clock.
 priv fn app(browser: bool, cfg: Settings, about: autopsy.server.About, problems: Vec<str>) -> u8
-    needs { autopsy.net.Wire, Jar, Heart, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Env, std.sys.Fs, std.tasks.Tasks, autopsy.windows.Win, autopsy.windows.Own }
+    needs { autopsy.net.Wire, Jar, Heart, Brain, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Env, std.sys.Fs, std.tasks.Tasks, autopsy.windows.Win, autopsy.windows.Own }
 {
     let face = autopsy.windows.Face { url: local_url(cfg), config: about.config.clone(), shared: cfg.listen == "0.0.0.0" }
     let bound = try autopsy.server.bind(cfg)

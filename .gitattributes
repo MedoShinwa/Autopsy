@@ -6,6 +6,10 @@
 *.mp4 binary
 *.exe binary
 *.AppImage binary
+*.pdf binary
+*.a binary
+ios/autopsy.patch -text linguist-generated
+ios/files/** linguist-vendored
 # The programs and the film do not count as source code.
 release/** linguist-generated
 media/** linguist-documentation

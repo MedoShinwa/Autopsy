@@ -1,0 +1,321 @@
+/// Talks to a llama.cpp server: which models it has, loading one, how much it can read, and chatting.
+///
+/// The context size always comes from the server, never from a guess: it is whatever the command
+/// that started llama-server gave it.
+namespace autopsy.llama
+
+priv const WHO: str = "the llama.cpp server"
+
+/// One model as the server describes it.
+@derive(Eq, Show)
+pub struct Model {
+    pub id: str
+    /// `unloaded`, `loading`, `loaded`, `sleeping`, `downloading` or `incomplete`.
+    pub state: str = "loaded"
+    pub failed: bool = false
+    pub exit_code: str = ""
+    /// How many tokens one request may use, or 0 when the list does not say.
+    pub context: u64 = 0
+}
+
+pub fn Model.is_up(m: Model) -> bool { m.state == "loaded" || m.state == "sleeping" }
+
+/// What a server can do.
+pub struct Server {
+    /// Whether models can be loaded and unloaded.
+    pub router: bool
+    pub models: Vec<Model>
+}
+
+priv fn headers(key: str) -> str {
+    let o: str = "User-Agent: Autopsy/${autopsy.VERSION}\r\nContent-Type: application/json\r\nAccept: application/json\r\n"
+    if !key.is_empty() { o.push("Authorization: Bearer $key\r\n") }
+    o
+}
+
+priv fn ask(ai: autopsy.Ai, path: str, body: Option<str>, ms: u64) -> autopsy.net.Answer needs { autopsy.net.Wire } fails { autopsy.Trouble } {
+    let call = autopsy.net.Call { url: "${ai.llama_url}$path", headers: headers(ai.llama_key), timeout_ms: ms, max_bytes: 20_000_000, near: true }
+    if body is .Some(b) { call.post = true; call.body = b.clone() }
+    autopsy.net.Wire.send(call, autopsy.net.Route.direct()) catch { e => fail autopsy.Trouble { text: autopsy.net_words(e, WHO) } }
+}
+
+/// The server's own words about what went wrong.
+priv fn complaint(a: autopsy.net.Answer) -> str {
+    if a.status == 401 || a.status == 403 { return "The llama.cpp server wants an API key. Add it in Settings." }
+    let said: str = match (try std.json.Value.parse_bytes(a.body)) { .Ok(v) => autopsy.read(v, "error/message;error;message"), .Err(_) => "" }
+    if said.is_empty() { "The llama.cpp server answered with error ${a.status}." } else { "The llama.cpp server says: ${autopsy.clip(said, 300)}" }
+}
+
+priv fn json_of(a: autopsy.net.Answer) -> std.json.Value fails { autopsy.Trouble } {
+    if a.status != 200 { fail autopsy.Trouble { text: complaint(a) } }
+    std.json.Value.parse_bytes(a.body) catch { _ => fail autopsy.Trouble { text: "That address does not answer like a llama.cpp server." } }
+}
+
+/// Reads the list from `GET /models`.
+pub fn read_models(v: std.json.Value) -> Vec<Model> {
+    let out: Vec<Model> = []
+    let list = autopsy.dig(v, "data") ?? { return out }
+    for i in 0..list.len() {
+        let m = list.at_view(i) ?? { continue }
+        let id = autopsy.read(m, "id")
+        if id.is_empty() { continue }
+        // Models that only draw or speak cannot write a summary.
+        if autopsy.dig(m, "architecture/output_modalities") is .Some(ways) {
+            let writes = false
+            for k in 0..ways.len() { if ways.at_view(k) is .Some(w) && (w.as_str() ?? "") == "text" { writes = true } }
+            if !writes && ways.len() > 0 { continue }
+        }
+        let state = autopsy.read(m, "status/value")
+        out.push(Model {
+            id, state: if state.is_empty() { "loaded" } else { state },
+            failed: autopsy.truth(m, "status/failed"),
+            exit_code: autopsy.read(m, "status/exit_code"),
+            context: autopsy.number(autopsy.read(m, "context_length")) ?? 0,
+        })
+    }
+    out
+}
+
+/// The context the model list gives when nothing better exists. Never the size it was trained for.
+priv fn meta_context(v: std.json.Value, id: str) -> u64 {
+    let list = autopsy.dig(v, "data") ?? { return 0 }
+    for i in 0..list.len() {
+        let m = list.at_view(i) ?? { continue }
+        if autopsy.read(m, "id") == id { return autopsy.number(autopsy.read(m, "meta/n_ctx")) ?? 0 }
+    }
+    0
+}
+
+/// Checks the server and lists its models.
+pub fn look(ai: autopsy.Ai, again: bool) -> Server needs { autopsy.net.Wire } fails { autopsy.Trouble } {
+    let health = ask(ai, "/health", .None, 6_000)?
+    if health.status == 503 { fail autopsy.Trouble { text: "The llama.cpp server is still loading its model. Try again in a moment." } }
+    if health.status != 200 { fail autopsy.Trouble { text: complaint(health) } }
+    let props = ask(ai, "/props", .None, 6_000)?
+    let router = match (try std.json.Value.parse_bytes(props.body)) { .Ok(v) => props.status == 200 && autopsy.read(v, "role") == "router", .Err(_) => false }
+    let list = json_of(ask(ai, if again && router { "/models?reload=1" } else { "/models" }, .None, 15_000)?)?
+    Server { router, models: read_models(list) }
+}
+
+priv fn model_body(id: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"model\":")
+    autopsy.js(mut b, id)
+    b.push_byte('}')
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// Asks the server to load `id`. It answers before the model is ready.
+pub fn load(ai: autopsy.Ai, id: str) needs { autopsy.net.Wire } fails { autopsy.Trouble } {
+    let a = ask(ai, "/models/load", .Some(model_body(id)), 30_000)?
+    if a.status == 200 { return }
+    if a.status == 404 {
+        let server = look(ai, true)?
+        if !server.router { fail autopsy.Trouble { text: "This llama-server was started with one fixed model. To choose models here, start it without -m, for example with --models-dir." } }
+        if !server.models.any({ m => m.id == id }) { fail autopsy.Trouble { text: "The llama.cpp server has no model called ${autopsy.clip(id, 120)} any more. Choose another one in Settings." } }
+    }
+    // Loaded, loading or sleeping already: just what was wanted.
+    if a.status == 400 && std.text.from_utf8_lossy(a.body).contains("already") { return }
+    fail autopsy.Trouble { text: complaint(a) }
+}
+
+pub fn unload(ai: autopsy.Ai, id: str) needs { autopsy.net.Wire } fails { autopsy.Trouble } {
+    let a = ask(ai, "/models/unload?wait=1", .Some(model_body(id)), 60_000)?
+    if a.status == 200 || (a.status == 400 && std.text.from_utf8_lossy(a.body).contains("not running")) { return }
+    if a.status == 404 { fail autopsy.Trouble { text: "This llama-server was started with one fixed model, so it cannot be unloaded from here." } }
+    fail autopsy.Trouble { text: complaint(a) }
+}
+
+/// The model to use and how many tokens one request to it may take, loading it first when needed.
+priv fn ready(job: str, ai: autopsy.Ai) -> (str, u64)
+    needs { autopsy.net.Wire, autopsy.Brain, std.sys.Clock } fails { autopsy.Trouble }
+{
+    let server = look(ai, false)?
+    if server.models.is_empty() { fail autopsy.Trouble { text: "The llama.cpp server has no models." } }
+    let id = ai.llama_model.clone()
+    if id.is_empty() || !server.router {
+        // One fixed model, or no choice made yet: take what is loaded.
+        let up = server.models.find({ m => m.is_up() })
+        match up {
+            .Some(m) => { if !server.router || id.is_empty() { id = m.id.clone() } }
+            .None => { if id.is_empty() { fail autopsy.Trouble { text: "Choose a model in Settings first." } } }
+        }
+    }
+    if server.router && !server.models.any({ m => m.id == id }) { server = look(ai, true)? }
+    autopsy.Brain.stage(job, .Reading, id)
+    let asked = false
+    for _ in 0..900u64 {
+        if !autopsy.Brain.wanted(job) { fail autopsy.Trouble { text: "" } }
+        let found = server.models.find({ m => m.id == id })
+        let .Some(m) = found else { fail autopsy.Trouble { text: "The llama.cpp server has no model called ${autopsy.clip(id, 120)}. Choose another one in Settings." } }
+        if m.is_up() { return (id.clone(), context(ai, m, server.router)?) }
+        if m.state == "downloading" || m.state == "incomplete" { fail autopsy.Trouble { text: "The llama.cpp server is still downloading ${autopsy.clip(id, 120)}." } }
+        if m.state == "unloaded" {
+            if asked {
+                let why: str = if m.exit_code.is_empty() { "" } else { " (exit code ${m.exit_code})" }
+                fail autopsy.Trouble { text: "The llama.cpp server could not load ${autopsy.clip(id, 120)}$why. If its memory is full, unload another model in Settings." }
+            }
+            autopsy.Brain.stage(job, .Loading, id)
+            // The model this program loaded before is not needed any more. Others stay as they are.
+            let old = autopsy.Brain.mine()
+            if !old.is_empty() && old != id && !autopsy.Brain.busy(job) { let _ = try unload(ai, old) }
+            load(ai, id)?
+            autopsy.Brain.set_mine(id)
+            asked = true
+        } else {
+            autopsy.Brain.stage(job, .Loading, id)
+            asked = true
+        }
+        std.sys.Clock.sleep(std.time.millis(1000))
+        server = Server { router: server.router, models: read_models(json_of(ask(ai, "/models", .None, 15_000)?)?) }
+    }
+    fail autopsy.Trouble { text: "The model took too long to load." }
+}
+
+/// How many tokens one request may take, prompt and answer together. In this order: the model
+/// list, the model's own properties, and the list's `n_ctx`.
+pub fn context(ai: autopsy.Ai, m: Model, router: bool) -> u64 needs { autopsy.net.Wire } fails { autopsy.Trouble } {
+    if m.context > 0 { return m.context }
+    let path: str = if router { "/props?model=${escaped(m.id)}&autoload=false" } else { "/props" }
+    let props = ask(ai, path, .None, 10_000)?
+    if props.status == 200 {
+        if (try std.json.Value.parse_bytes(props.body)) is .Ok(v) {
+            let n = autopsy.number(autopsy.read(v, "default_generation_settings/n_ctx")) ?? 0
+            if n > 0 { return n }
+        }
+    }
+    let list = json_of(ask(ai, "/models", .None, 15_000)?)?
+    let n = meta_context(list, m.id)
+    if n > 0 { return n }
+    fail autopsy.Trouble { text: "The llama.cpp server does not say how much ${autopsy.clip(m.id, 120)} can read." }
+}
+
+priv fn escaped(s: str) -> str {
+    let o: str = ""
+    std.url.encode_component(mut o, s)
+    o
+}
+
+/// The chat request. The same body is used for counting, so the count is exact.
+pub fn chat_body(model: str, turns: Vec<autopsy.Turn>, most: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"model\":")
+    autopsy.js(mut b, model)
+    b.push_str(",\"messages\":[")
+    for i in 0..turns.len() {
+        if i > 0 { b.push_byte(',') }
+        b.push_str("{\"role\":")
+        autopsy.js(mut b, turns[i].role)
+        b.push_str(",\"content\":")
+        autopsy.js(mut b, turns[i].text)
+        b.push_byte('}')
+    }
+    // Models that can skip their thinking answer much sooner. Others ignore this.
+    b.push_str("],\"max_tokens\":$most,\"stream\":true,\"chat_template_kwargs\":{\"enable_thinking\":false}}")
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// How many tokens `body` takes, counted by the server. Without that, a careful estimate.
+priv fn count(ai: autopsy.Ai, body: str) -> u64 needs { autopsy.net.Wire } fails { autopsy.Trouble } {
+    let a = ask(ai, "/v1/chat/completions/input_tokens", .Some(body.clone()), 30_000)?
+    if a.status == 200 {
+        if (try std.json.Value.parse_bytes(a.body)) is .Ok(v) && autopsy.number(autopsy.read(v, "input_tokens")) is .Some(n) { return n }
+    }
+    body.len() * 2 / 5
+}
+
+/// The shortest answer worth asking for, and the longest one allowed.
+priv fn least(ctx: u64) -> u64 { std.num.clamp(ctx / 4, 64, 700) }
+priv const MOST: u64 = 2048
+/// Tokens left free, so an answer never runs into the end of the context.
+priv const EDGE: u64 = 16
+
+/// The messages for one try, with `room` bytes of sources and the last `keep` earlier messages.
+pub fn messages(d: autopsy.Draft, day: str, room: u64, keep: u64) -> Vec<autopsy.Turn> {
+    let out: Vec<autopsy.Turn> = [autopsy.Turn { role: "system", text: autopsy.instructions(if d.say.is_empty() { d.q } else { d.say }, day) }]
+    let from = d.past.len() - std.num.min(keep, d.past.len())
+    for i in from..d.past.len() { out.push(d.past[i].clone()) }
+    out.push(autopsy.Turn { role: "user", text: autopsy.question(d.q, d.say, d.clues, room) })
+    out
+}
+
+priv struct Ear {
+    lines: autopsy.Lines = autopsy.Lines {}
+    voice: autopsy.Voice = autopsy.Voice {}
+    said: u64 = 0
+    writing: bool = false
+    cut: bool = false
+    wrong: str = ""
+    /// The context the server names when a prompt was too long.
+    limit: u64 = 0
+}
+
+/// Notes what `e` says about an error.
+priv fn hear_error(mut ear: Ear, e: std.json.Value) {
+    let kind = autopsy.read(e, "error/type")
+    if kind == "exceed_context_size_error" { ear.limit = autopsy.number(autopsy.read(e, "error/n_ctx")) ?? 0 }
+    let said = autopsy.read(e, "error/message;error")
+    ear.wrong = if said.is_empty() { "The llama.cpp server reported an error." } else { "The llama.cpp server says: ${autopsy.clip(said, 300)}" }
+}
+
+priv fn hear(mut ear: Ear, id: str, piece: [u8]) -> bool needs { autopsy.Brain } {
+    for event in ear.lines.feed(piece) {
+        let v = std.json.Value.parse(event) catch { _ => continue }
+        if autopsy.dig(v, "error") is .Some(_) { hear_error(mut ear, v); return false }
+        let text = ear.voice.speak(autopsy.read(v, "choices/0/delta/content"))
+        if !text.is_empty() {
+            if !ear.writing { ear.writing = true; autopsy.Brain.stage(id, .Writing, "") }
+            ear.said += text.trim().len()
+            autopsy.Brain.add(id, text)
+        }
+        if autopsy.read(v, "choices/0/finish_reason") == "length" { ear.cut = true }
+    }
+    autopsy.Brain.wanted(id)
+}
+
+/// Writes the answer for `d`. Returns whether it was cut off.
+pub fn write(d: autopsy.Draft, ai: autopsy.Ai) -> bool
+    needs { autopsy.net.Wire, autopsy.Brain, std.sys.Clock } fails { autopsy.Trouble }
+{
+    let (model, ctx) = ready(d.id, ai)?
+    let day = autopsy.today()
+    let keep = d.past.len()
+    // About three bytes to a token, and never more than a quick summary needs.
+    let room = std.num.min(ctx * 2, 11_000)
+    for _ in 0..14u64 {
+        if !autopsy.Brain.wanted(d.id) { fail autopsy.Trouble { text: "" } }
+        autopsy.Brain.stage(d.id, .Thinking, model)
+        let turns = messages(d, day, room, keep)
+        let need = count(ai, chat_body(model, turns, MOST))?
+        if need + least(ctx) + EDGE > ctx {
+            // Too long: first the oldest messages go, then the sources get shorter.
+            if keep > 0 { keep -= std.num.min(keep, 2); continue }
+            if room <= 300 { fail autopsy.Trouble { text: "The context of this model is only $ctx tokens, too small for a summary. Start llama-server with a larger one." } }
+            let spare = ctx - std.num.min(ctx, least(ctx))
+            room = std.num.max(std.num.min(room * spare / std.num.max(need, 1) * 9 / 10, room * 3 / 4), 300)
+            continue
+        }
+        autopsy.Brain.cite(d.id, d.sources, autopsy.question(d.q, d.say, d.clues, room))
+        let call = autopsy.net.Call {
+            url: "${ai.llama_url}/v1/chat/completions", post: true, headers: headers(ai.llama_key), near: true, timeout_ms: 600_000,
+            body: chat_body(model, turns, std.num.min(MOST, ctx - need - EDGE)),
+        }
+        let ear = Ear {}
+        let a = autopsy.net.Wire.flow(call, autopsy.net.Route.direct()) { piece => hear(mut ear, d.id, piece) } catch {
+            e => fail autopsy.Trouble { text: if autopsy.Brain.wanted(d.id) { autopsy.net_words(e, WHO) } else { "" } }
+        }
+        if !autopsy.Brain.wanted(d.id) { fail autopsy.Trouble { text: "" } }
+        if a.status >= 300 {
+            match (try std.json.Value.parse_bytes(a.body)) { .Ok(v) => { hear_error(mut ear, v) }, .Err(_) => { ear.wrong = complaint(a) } }
+            if a.status == 401 || a.status == 403 { ear.wrong = complaint(a) }
+        }
+        if ear.limit > 0 && ear.said == 0 && ear.limit < ctx { ctx = ear.limit; continue }
+        if ear.limit > 0 && ear.said == 0 && room > 300 { room = room / 2; continue }
+        if !ear.wrong.is_empty() { fail autopsy.Trouble { text: ear.wrong } }
+        if ear.said == 0 {
+            fail autopsy.Trouble { text: if ear.cut { "The model used its whole answer for thinking. A model that thinks less works better here." } else { "The model gave an empty answer." } }
+        }
+        return ear.cut
+    }
+    fail autopsy.Trouble { text: "The sources do not fit into this model's context." }
+}

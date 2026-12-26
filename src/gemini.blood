@@ -1,0 +1,145 @@
+/// Talks to Google's Gemini API with the owner's key.
+namespace autopsy.gemini
+
+priv const BASE: str = "https://generativelanguage.googleapis.com/v1beta"
+priv const WHO: str = "the Gemini API"
+
+@derive(Eq, Show)
+pub struct Model { pub id: str, pub label: str, pub context: u64 }
+
+/// Kinds of models that do not answer in text, or only through other interfaces.
+priv const OTHER: [str; 14] = ["image", "tts", "audio", "live", "embedding", "robotics", "computer-use", "transcribe", "banana", "omni", "lyria", "veo", "aqa", "vision"]
+
+priv fn headers(key: str) -> str { "User-Agent: Autopsy/${autopsy.VERSION}\r\nContent-Type: application/json\r\nx-goog-api-key: $key\r\n" }
+
+/// What an error answer means for the person reading.
+pub fn complaint(status: u16, body: [u8]) -> str {
+    let (said, kind): (str, str) = match (try std.json.Value.parse_bytes(body)) {
+        .Ok(v) => (autopsy.read(v, "error/message;0/error/message"), autopsy.read(v, "error/status;0/error/status")),
+        .Err(_) => ("", ""),
+    }
+    if kind == "RESOURCE_EXHAUSTED" || status == 429 { return "Your Gemini key has reached its limit. Wait a little, or choose another model in Settings." }
+    if said.contains("API key") || kind == "UNAUTHENTICATED" || kind == "PERMISSION_DENIED" { return "Gemini does not accept this API key. Check it in Settings." }
+    if status == 404 { return "Gemini no longer has this model. Choose another one in Settings." }
+    if status == 503 || kind == "UNAVAILABLE" { return "Gemini is overloaded right now. Try again in a moment." }
+    if said.is_empty() { "The Gemini API answered with error $status." } else { "Gemini says: ${autopsy.clip(said, 300)}" }
+}
+
+priv fn send(call: autopsy.net.Call, cfg: autopsy.Settings) -> autopsy.net.Answer needs { autopsy.net.Wire } fails { autopsy.Trouble } {
+    let last: str = ""
+    for r in cfg.routes() {
+        match (try autopsy.net.Wire.send(call, r)) { .Ok(a) => return a, .Err(e) => { last = autopsy.net_words(e, WHO) } }
+    }
+    fail autopsy.Trouble { text: last }
+}
+
+/// The text models among one page of `GET /models`.
+pub fn read_models(v: std.json.Value) -> Vec<Model> {
+    let out: Vec<Model> = []
+    let list = autopsy.dig(v, "models") ?? { return out }
+    for i in 0..list.len() {
+        let m = list.at_view(i) ?? { continue }
+        let name = autopsy.read(m, "name")
+        if !name.starts_with("models/") { continue }
+        let id = autopsy.net.cut(name, 7, name.len())
+        if !(id.starts_with("gemini") || id.starts_with("gemma")) { continue }
+        let can = false
+        if autopsy.dig(m, "supportedGenerationMethods") is .Some(ways) { for k in 0..ways.len() { if ways.at_view(k) is .Some(w) && (w.as_str() ?? "") == "generateContent" { can = true } } }
+        for o in OTHER { if id.contains(o) { can = false } }
+        if !can { continue }
+        let label = autopsy.read(m, "displayName")
+        out.push(Model { id: id.clone(), label: if label.is_empty() { id } else { label }, context: autopsy.number(autopsy.read(m, "inputTokenLimit")) ?? 0 })
+    }
+    out
+}
+
+/// Every model this key can use for text.
+pub fn models(key: str, cfg: autopsy.Settings) -> Vec<Model> needs { autopsy.net.Wire } fails { autopsy.Trouble } {
+    let out: Vec<Model> = []
+    let page: str = ""
+    for _ in 0..5u64 {
+        let more: str = if page.is_empty() { "" } else { "&pageToken=${autopsy.form(page)}" }
+        let a = send(autopsy.net.Call { url: "$BASE/models?pageSize=1000$more", headers: headers(key), timeout_ms: 12_000 }, cfg)?
+        if a.status != 200 { fail autopsy.Trouble { text: complaint(a.status, a.body) } }
+        let v = std.json.Value.parse_bytes(a.body) catch { _ => fail autopsy.Trouble { text: "The Gemini API sent something unreadable." } }
+        out.append_cloned(read_models(v))
+        page = autopsy.read(v, "nextPageToken")
+        if page.is_empty() { break }
+    }
+    out
+}
+
+/// The request for one answer.
+pub fn body(turns: Vec<autopsy.Turn>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"systemInstruction\":{\"parts\":[{\"text\":")
+    autopsy.js(mut b, turns[0].text)
+    b.push_str("}]},\"contents\":[")
+    for i in 1..turns.len() {
+        if i > 1 { b.push_byte(',') }
+        b.push_str(if turns[i].role == "assistant" { "{\"role\":\"model\",\"parts\":[{\"text\":" } else { "{\"role\":\"user\",\"parts\":[{\"text\":" })
+        autopsy.js(mut b, turns[i].text)
+        b.push_str("}]}")
+    }
+    // Thinking counts towards this limit, so it is generous.
+    b.push_str("],\"generationConfig\":{\"maxOutputTokens\":8192}}")
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv struct Ear { lines: autopsy.Lines = autopsy.Lines {}, said: u64 = 0, writing: bool = false, end: str = "", wrong: str = "" }
+
+priv fn hear(mut ear: Ear, id: str, piece: [u8]) -> bool needs { autopsy.Brain } {
+    for event in ear.lines.feed(piece) {
+        let v = std.json.Value.parse(event) catch { _ => continue }
+        if autopsy.dig(v, "error") is .Some(_) { ear.wrong = complaint(0, std.bytes.of_str(event)); return false }
+        if autopsy.dig(v, "candidates/0/content/parts") is .Some(parts) {
+            for i in 0..parts.len() {
+                let p = parts.at_view(i) ?? { continue }
+                if autopsy.truth(p, "thought") { continue }
+                let text = match p.get_view("text") { .Some(t) => t.as_str() ?? "", .None => "" }
+                if text.is_empty() { continue }
+                if !ear.writing { ear.writing = true; autopsy.Brain.stage(id, .Writing, "") }
+                ear.said += text.trim().len()
+                autopsy.Brain.add(id, text)
+            }
+        }
+        let end = autopsy.read(v, "candidates/0/finishReason;promptFeedback/blockReason")
+        if !end.is_empty() { ear.end = end }
+    }
+    autopsy.Brain.wanted(id)
+}
+
+/// Writes the answer for `d`. Returns whether it was cut off.
+pub fn write(d: autopsy.Draft, ai: autopsy.Ai, cfg: autopsy.Settings) -> bool
+    needs { autopsy.net.Wire, autopsy.Brain, std.sys.Clock } fails { autopsy.Trouble }
+{
+    let room: u64 = 22_000
+    autopsy.Brain.stage(d.id, .Thinking, ai.gemini_model)
+    autopsy.Brain.cite(d.id, d.sources, autopsy.question(d.q, d.say, d.clues, room))
+    let call = autopsy.net.Call {
+        url: "$BASE/models/${ai.gemini_model}:streamGenerateContent?alt=sse", post: true, headers: headers(ai.gemini_key), timeout_ms: 90_000,
+        body: body(autopsy.llama.messages(d, autopsy.today(), room, 8)),
+    }
+    let routes = cfg.routes()
+    let ear = Ear {}
+    let last: str = ""
+    for r in routes {
+        let got = try autopsy.net.Wire.flow(call, r) { piece => hear(mut ear, d.id, piece) }
+        if !autopsy.Brain.wanted(d.id) { fail autopsy.Trouble { text: "" } }
+        match move got {
+            .Err(e) => {
+                last = autopsy.net_words(e, WHO)
+                if ear.said > 0 { fail autopsy.Trouble { text: last } }
+            },
+            .Ok(a) => {
+                if a.status >= 300 { fail autopsy.Trouble { text: complaint(a.status, a.body) } }
+                if !ear.wrong.is_empty() { fail autopsy.Trouble { text: ear.wrong } }
+                if ear.said == 0 {
+                    fail autopsy.Trouble { text: if ear.end == "MAX_TOKENS" { "The model used its whole answer for thinking. Choose another one in Settings." } else if ear.end.is_empty() || ear.end == "STOP" { "The model gave an empty answer." } else { "Gemini declined to answer this (${std.text.ascii_lower_str(ear.end)})." } }
+                }
+                return ear.end == "MAX_TOKENS"
+            },
+        }
+    }
+    fail autopsy.Trouble { text: last }
+}

@@ -1,0 +1,168 @@
+/// The part of the iPhone app's ad blocker that WebKit's own content blocker cannot do: styles and small
+/// scripts for single sites, from AdGuard's filter lists. `ios/shield/build_shield.py` writes the file.
+///
+/// Each line of the file starts with a letter and has its fields between tabs:
+///
+///     X  the source of AdGuard's ExtendedCss, as a JSON string
+///     S  the source of one scriptlet, as a JSON string
+///     N  sites where rules for every site are switched off, with commas
+///     R  kind, sites where the rule is switched off, a test for the path, the rule
+///     D  a site, the numbers of its rules; sorted by site, and "name.*" stands for every ending
+///
+/// The kinds are s (scriptlet), j (script), c (style) and e (style in ExtendedCss's language).
+namespace autopsy.shield
+
+pub struct Book {
+    text: str
+    library: u64 = 0
+    pieces: Vec<u64> = []
+    rules: Vec<u64> = []
+    sites: Vec<u64> = []
+    bare: Set<str> = Set.new<str>()
+}
+
+/// Where the line that starts at `at` ends.
+priv fn line_end(text: str, at: u64) -> u64 { text.find_from("\n", at) ?? text.len() }
+
+/// Field `n` of the line at `at`. The last field may itself hold tabs, so it is read with `rest`.
+priv fn field(b: Book, at: u64, n: u64) -> str {
+    let from = start_of(b, at, n)
+    let end = line_end(b.text, from)
+    let tab = b.text.find_from("\t", from) ?? end
+    b.text[from..std.num.min(tab, end)].clone()
+}
+
+priv fn rest(b: Book, at: u64, n: u64) -> str {
+    let from = start_of(b, at, n)
+    b.text[from..line_end(b.text, from)].clone()
+}
+
+priv fn start_of(b: Book, at: u64, n: u64) -> u64 {
+    let from = at
+    for _ in 0..n { from = (b.text.find_from("\t", from) ?? { return b.text.len() }) + 1 }
+    from
+}
+
+/// Reads the file's text. `None` when it is not one of ours.
+pub fn read(move text: str) -> Option<Book> {
+    if !text.starts_with("autopsy-shield\t1\n") { return .None }
+    let b = Book { text }
+    let at = line_end(b.text, 0) + 1
+    while at < b.text.len() {
+        match b.text.byte(at) {
+            'X' => b.library = at,
+            'S' => b.pieces.push(at),
+            'R' => b.rules.push(at),
+            'D' => b.sites.push(at),
+            'N' => { for d in rest(b, at, 1).split(",") { b.bare.insert(d.clone()) } },
+            _ => (),
+        }
+        at = line_end(b.text, at) + 1
+    }
+    .Some(b)
+}
+
+/// The numbers of the rules for exactly `site`.
+priv fn numbers(b: Book, site: str) -> Vec<u64> {
+    let (low, high) = (0u64, b.sites.len())
+    while low < high {
+        let mid = (low + high) / 2
+        if field(b, b.sites[mid], 1) < site { low = mid + 1 } else { high = mid }
+    }
+    let found: Vec<u64> = []
+    if low < b.sites.len() && field(b, b.sites[low], 1) == site {
+        for n in rest(b, b.sites[low], 2).split(",") { if autopsy.number(n) is .Some(i) && i < b.rules.len() { found.push(i) } }
+    }
+    found
+}
+
+/// `a.b.co.uk` belongs to `a.b.co.uk`, `b.co.uk`, `co.uk`, `uk`, and to `a.*`, `b.*` and so on.
+priv fn names(host: str) -> Vec<str> {
+    let all: Vec<str> = [host.clone()]
+    let at = 0u64
+    loop {
+        let dot = host.find_from(".", at) ?? { break }
+        all.push(host[dot + 1..host.len()].clone())
+        at = dot + 1
+    }
+    let ends: Vec<str> = []
+    for a in all {
+        let from = 0u64
+        loop {
+            let dot = a.find_from(".", from) ?? { break }
+            ends.push("${a[0..dot]}.*")
+            from = dot + 1
+        }
+    }
+    for e in ends { if !all.contains(e) { all.push(e.clone()) } }
+    all
+}
+
+/// The script for pages of `host`, to run before anything on them. Empty when there is nothing to do.
+pub fn script(b: Book, host: str) -> str {
+    let mine = names(host)
+    let picked: Vec<u64> = []
+    for n in mine { for i in numbers(b, n) { if !picked.contains(i) { picked.push(i) } } }
+    let off = false
+    for n in mine { if b.bare.contains(n) { off = true } }
+    if !off { for i in numbers(b, "*") { if !picked.contains(i) { picked.push(i) } } }
+    let (acts, css, ext) = ("", "", "")
+    let loaded: Vec<str> = []
+    for i in picked {
+        let at = b.rules[i]
+        let skip = false
+        for d in field(b, at, 2).split(",") { if !d.is_empty() && mine.contains(d) { skip = true } }
+        if skip { continue }
+        let when = field(b, at, 3)
+        if !when.is_empty() { when = "if(/$when/.test(at))" }
+        match field(b, at, 1) {
+            "s" => {
+                let which = field(b, at, 4)
+                if !loaded.contains(which) {
+                    let n = autopsy.number(which) ?? { continue }
+                    if n >= b.pieces.len() { continue }
+                    loaded.push(which.clone())
+                    acts.push("f[$which]=")
+                    acts.push(source(rest(b, b.pieces[n], 1)))
+                    acts.push(";\n")
+                }
+                acts.push("${when}run($which,${rest(b, at, 5)});\n")
+            },
+            "j" => acts.push("${when}try{(function(){${rest(b, at, 4)}\n}).call(window)}catch(e){}\n"),
+            "c" => css.push("${when}css.push(${rest(b, at, 4)});\n"),
+            _ => ext.push("${when}ext.push(${rest(b, at, 4)});\n"),
+        }
+    }
+    if acts.is_empty() && css.is_empty() && ext.is_empty() { return "" }
+    let o = "(()=>{if(location.hostname!==\""
+    o.push(host)
+    o.push("\")return;const at=location.pathname+location.search,f={};\n")
+    if !acts.is_empty() {
+        o.push("const run=(i,a)=>{const n=a[0],r=a.slice(1);try{f[i]({name:n,args:r,engine:\"autopsy\",version:\"1\",verbose:false,domainName:location.hostname,uniqueId:\"autopsy\"},r)}catch(e){}};\n")
+        o.push(acts)
+    }
+    if !css.is_empty() {
+        o.push("const css=[];")
+        o.push(css)
+        // A style element would be stopped by many sites' security policy, a constructed sheet is not.
+        // Some sites replace the list of sheets while they load, so it is looked at again.
+        o.push("if(css.length)try{const s=new CSSStyleSheet();for(const c of css)try{s.insertRule(c,s.cssRules.length)}catch(e){}")
+        o.push("const put=()=>{if(!document.adoptedStyleSheets.includes(s))document.adoptedStyleSheets=[...document.adoptedStyleSheets,s]};")
+        o.push("put();addEventListener(\"DOMContentLoaded\",put);addEventListener(\"load\",put)}catch(e){}\n")
+    }
+    if !ext.is_empty() {
+        o.push("const ext=[];")
+        o.push(ext)
+        o.push("if(ext.length)try{")
+        o.push(source(rest(b, b.library, 1)))
+        o.push("\nnew ExtendedCss({cssRules:ext}).apply()}catch(e){}\n")
+    }
+    o.push("})()")
+    o
+}
+
+/// JavaScript that was kept as a JSON string.
+priv fn source(quoted: str) -> str {
+    let v = std.json.Value.parse(quoted) catch { _ => return "" }
+    v.as_str() ?? ""
+}

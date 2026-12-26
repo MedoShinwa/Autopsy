@@ -14,6 +14,9 @@ priv layer FakeNet(plan: Vec<(str, str)>, seen: std.sync.Shared<std.sync.Mutex<V
         }
         fail autopsy.net.NetError { fault: .Broken, detail: "unplugged" }
     }
+    fn flow(_call: autopsy.net.Call, _route: autopsy.net.Route, _sink: ([u8]) -> bool) -> autopsy.net.Answer fails { autopsy.net.NetError } {
+        fail autopsy.net.NetError { fault: .Broken, detail: "unplugged" }
+    }
 }
 
 priv const YEP: str = r#"["Ok",{"results":[{"url":"https://one.example/a?utm_source=yep","title":"One","snippet":"first <b>hit</b>"},{"url":"https://two.example/","title":"Two","snippet":"second"}]}]"#

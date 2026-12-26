@@ -1,0 +1,121 @@
+/// The addresses under `/ai` that the pages' script talks to.
+namespace autopsy.server
+
+priv fn trouble_json(t: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"error\":")
+    autopsy.js(mut b, t)
+    b.push_byte('}')
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// Starts an answer for the search in the form's `search`, or a follow-up to the job `after`.
+priv fn run_job(form: str, p: autopsy.web.Prefs) -> str needs { autopsy.Brain } {
+    let ask = read_ask(param(form, "search"), p)
+    let say = autopsy.dom.squeeze(autopsy.clip(param(form, "say"), 500))
+    if ask.q.is_empty() { return trouble_json("There is nothing to summarise.") }
+    let id = autopsy.Brain.begin(ask, say, param(form, "after"), param(form, "anew") == "1") catch { _ => return trouble_json("The answer could not be started.") }
+    "{\"id\":\"$id\"}"
+}
+
+/// What has been written since byte `from`.
+priv fn more(query: str) -> str needs { autopsy.Brain } {
+    let from = autopsy.number(param(query, "from")) ?? 0
+    let have = autopsy.number(param(query, "have")) ?? 0
+    let k = autopsy.Brain.peek(param(query, "id"), from) ?? { return "{\"stage\":\"gone\"}" }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"stage\":\"${k.stage.slug()}\",\"at\":${k.at},\"cut\":${k.cut},\"piece\":")
+    autopsy.js(mut b, k.piece)
+    b.push_str(",\"note\":")
+    autopsy.js(mut b, k.note)
+    b.push_str(",\"model\":")
+    autopsy.js(mut b, k.model)
+    if k.sources.len() != have {
+        b.push_str(",\"sources\":[")
+        for i in 0..k.sources.len() {
+            if i > 0 { b.push_byte(',') }
+            b.push_str("{\"url\":")
+            autopsy.js(mut b, k.sources[i].url)
+            b.push_str(",\"title\":")
+            autopsy.js(mut b, k.sources[i].title)
+            b.push_str(",\"host\":")
+            autopsy.js(mut b, autopsy.host_of(k.sources[i].url))
+            b.push_byte('}')
+        }
+        b.push_byte(']')
+    }
+    b.push_byte('}')
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// The settings a form describes. An empty key field keeps the saved key, but a llama.cpp key
+/// never moves to another address by itself.
+pub fn ai_from(form: str, old: autopsy.Ai) -> autopsy.Ai {
+    let new = old.clone()
+    if autopsy.Maker.parse(param(form, "maker")) is .Some(m) { new.maker = m }
+    if !params(form, "start").is_empty() { new.auto = param(form, "start") != "button" }
+    let typed = param(form, "llama_url")
+    if params(form, "llama_url").is_empty() { () } else if typed.trim().is_empty() { new.llama_url = "" } else if autopsy.config.clean_address(typed) is .Some(a) { new.llama_url = a }
+    if new.llama_url != old.llama_url || param(form, "llama_forget") == "1" { new.llama_key = "" }
+    if param(form, "gemini_forget") == "1" { new.gemini_key = "" }
+    let k = autopsy.config.header_safe(param(form, "llama_key"))
+    if !k.is_empty() { new.llama_key = k }
+    let g = autopsy.config.header_safe(param(form, "gemini_key"))
+    if !g.is_empty() { new.gemini_key = g }
+    if !params(form, "llama_model").is_empty() { new.llama_model = autopsy.clip(param(form, "llama_model"), 400).trim() }
+    if !params(form, "gemini_model").is_empty() { new.gemini_model = autopsy.config.model_name(param(form, "gemini_model")) }
+    new
+}
+
+/// The models of the server or key in the form.
+priv fn list_models(form: str, cfg: autopsy.Settings) -> str needs { autopsy.net.Wire, autopsy.Brain } {
+    let ai = ai_from(form, autopsy.Brain.ai())
+    let b = std.bytes.Bytes.new()
+    if ai.maker is .Gemini {
+        if ai.gemini_key.is_empty() { return trouble_json("Enter an API key first.") }
+        let found = autopsy.gemini.models(ai.gemini_key, cfg) catch { t => return trouble_json(t.text) }
+        b.push_str("{\"switch\":false,\"models\":[")
+        for i in 0..found.len() {
+            if i > 0 { b.push_byte(',') }
+            b.push_str("{\"id\":")
+            autopsy.js(mut b, found[i].id)
+            b.push_str(",\"label\":")
+            autopsy.js(mut b, found[i].label)
+            b.push_str(",\"state\":\"\",\"context\":${found[i].context}}")
+        }
+    } else {
+        if ai.llama_url.is_empty() { return trouble_json("Enter the address of your llama-server first, for example http://192.168.1.20:8080.") }
+        let server = autopsy.llama.look(ai, true) catch { t => return trouble_json(t.text) }
+        b.push_str("{\"switch\":${server.router},\"models\":[")
+        for i in 0..server.models.len() {
+            let m = server.models[i].clone()
+            let ctx: u64 = if m.is_up() { autopsy.llama.context(ai, m, server.router) ?? 0 } else { m.context }
+            if i > 0 { b.push_byte(',') }
+            b.push_str("{\"id\":")
+            autopsy.js(mut b, m.id)
+            b.push_str(",\"label\":")
+            autopsy.js(mut b, m.id)
+            b.push_str(",\"state\":")
+            autopsy.js(mut b, if m.failed && m.state == "unloaded" { "failed" } else { m.state })
+            b.push_str(",\"context\":$ctx}")
+        }
+    }
+    b.push_str("]}")
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// Loads or unloads a llama.cpp model.
+priv fn switch_model(form: str) -> str needs { autopsy.net.Wire, autopsy.Brain } {
+    let ai = ai_from(form, autopsy.Brain.ai())
+    let id = param(form, "id")
+    if ai.llama_url.is_empty() || id.is_empty() { return trouble_json("Choose a model first.") }
+    let done = if param(form, "do") == "unload" {
+        if autopsy.Brain.busy("") { return trouble_json("The model is writing an answer right now. Try again when it is done.") }
+        if autopsy.Brain.mine() == id { autopsy.Brain.set_mine("") }
+        try autopsy.llama.unload(ai, id)
+    } else {
+        autopsy.Brain.set_mine(id)
+        try autopsy.llama.load(ai, id)
+    }
+    match done { .Ok(_) => "{}", .Err(t) => trouble_json(t.text) }
+}

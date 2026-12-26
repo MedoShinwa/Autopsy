@@ -23,6 +23,11 @@ pub fn number(s: str) -> Option<u64> {
     n
 }
 
+/// Whether the value at `path` is a plain `true`.
+pub fn truth(v: std.json.Value, path: str) -> bool {
+    match dig(v, path) { .Some(x) => x.as_bool() ?? false, .None => false }
+}
+
 /// What a value reads as: text as it is, numbers as digits, a list of texts joined with commas.
 pub fn say(v: std.json.Value) -> str {
     if v.as_str() is .Some(s) { return s }
